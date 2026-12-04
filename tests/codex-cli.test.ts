@@ -7,21 +7,21 @@ import { normalizeContext } from "@earendil-works/pi-ai/utils/transcript";
 import type { Context, ToolResultMessage } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 
-test("Codex opt-in, account checks, model selection and LearnHarness tool continuation", { skip: process.platform === "win32" }, async t => {
+test("Codex opt-in, CLI authentication errors, model selection and LearnHarness tool continuation", { skip: process.platform === "win32" }, async t => {
 	const dir = mkdtempSync(join(tmpdir(), "lh-codex-test-"));
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
 	const binary = join(dir, "codex");
 	copyFileSync(new URL("./fixtures/codex/codex.mjs", import.meta.url), binary);
 	chmodSync(binary, 0o755);
-	const account = join(dir, "account");
+	const failure = join(dir, "failure");
 	const log = join(dir, "calls");
-	const env = { LH_CODEX_MODEL_PROVIDER: "", PATH: dir + delimiter + process.env.PATH, LH_DATA_DIR: dir, LH_AUTH_FILE: join(dir, "auth.json"), LH_CODEX_FIXTURE_ACCOUNT: account, LH_CODEX_FIXTURE_LOG: log };
+	const env = { LH_CODEX_MODEL_PROVIDER: "", PATH: dir + delimiter + process.env.PATH, LH_DATA_DIR: dir, LH_AUTH_FILE: join(dir, "auth.json"), LH_CODEX_FIXTURE_ERROR: failure, LH_CODEX_FIXTURE_LOG: log };
 	for (const [name, value] of Object.entries(env)) {
 		const old = process.env[name];
 		process.env[name] = value;
 		t.after(() => { if (old === undefined) delete process.env[name]; else process.env[name] = old; });
 	}
-	writeFileSync(account, "chatgpt");
+	writeFileSync(failure, "");
 	writeFileSync(log, "");
 	const { writeSettings } = await import("../src/store/settings.ts");
 	const { refreshConnectionCatalog, modelCatalog, validateChatSettings } = await import("../src/server/model-catalog.ts");
@@ -57,12 +57,13 @@ test("Codex opt-in, account checks, model selection and LearnHarness tool contin
 	await refreshConnectionCatalog(provider);
 	assert(modelCatalog().models.some(m => m.provider === provider));
 	assert.equal((await run()).stopReason, "stop");
-	writeFileSync(account, "apiKey");
+	writeFileSync(failure, "Fixture authentication failed");
 	const refused = await run();
 	assert.equal(refused.stopReason, "error");
-	assert.match(refused.errorMessage ?? "", /Sign in to Codex with ChatGPT/);
-	assert.equal(readFileSync(log, "utf8").split("turn/start").length - 1, 4);
+	assert.match(refused.errorMessage ?? "", /Codex turn\/start: Fixture authentication failed/);
+	assert.equal(readFileSync(log, "utf8").split("turn/start").length - 1, 5);
 	await refreshConnectionCatalog(provider);
 	assert(!modelCatalog().models.some(m => m.provider === provider));
 	assert.equal(validateChatSettings({ model: pin }).ok, false);
+	assert(!readFileSync(log, "utf8").includes("account/read"));
 });

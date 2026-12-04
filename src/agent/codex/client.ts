@@ -88,8 +88,6 @@ export async function withCodex<T>(signal: AbortSignal | undefined, run: (client
 			signal?.throwIfAborted();
 			await client.request("initialize", { clientInfo: { name: "learnharness", version: metadata.version }, capabilities: { experimentalApi: true } });
 			send({ method: "initialized", params: {} });
-			const account = z.object({ account: z.object({ type: z.string() }).nullable() }).parse(await client.request("account/read", { refreshToken: false }));
-			if (account.account?.type !== "chatgpt") throw new Error("Sign in to Codex with ChatGPT using codex login.");
 			return await run(client, cwd);
 		} finally {
 			signal?.removeEventListener("abort", stop);

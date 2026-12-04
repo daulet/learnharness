@@ -24,7 +24,7 @@ Optional web search supports Tavily, Brave, Exa, Firecrawl, and hosted Ollama se
 
 To use OpenAI directly for this checkout, set `LH_CODEX_MODEL_PROVIDER=openai` in `.env.development.local` for `npm run dev`. With the variable unset, LearnHarness follows your CLI provider.
 
-LearnHarness discovers models through the CLI and checks its ChatGPT login before each model request. It starts a temporary Codex thread with the lesson transcript and available LearnHarness tools. LearnHarness executes tool calls and supplies the results on the next request. The CLI must support the app-server dynamic tool protocol. This integration targets Codex CLI 0.173.0.
+LearnHarness discovers models through the CLI and lets Codex handle authentication. It starts a temporary Codex thread with the lesson transcript and available LearnHarness tools. LearnHarness executes tool calls and supplies the results on the next request. The CLI must support the app-server dynamic tool protocol. This integration targets Codex CLI 0.173.0.
 
 ## Start a session
 

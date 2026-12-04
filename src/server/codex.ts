@@ -2,8 +2,7 @@ import type { Api, Model } from "@earendil-works/pi-ai";
 import { discoverCodexModels } from "../agent/codex/catalog.ts";
 import { readSettings } from "../store/settings.ts";
 
-// Next route modules share one published snapshot. Account type is checked
-// again in the child that performs inference.
+// Next route modules share one published snapshot.
 const key = Symbol.for("learnharness.codex.catalog");
 type Catalog = { models: Model<Api>[]; error?: string; pending?: Promise<void> };
 const shared = globalThis as typeof globalThis & { [key]?: Catalog };

@@ -10,9 +10,14 @@ for await (const line of createInterface({ input: process.stdin })) {
 	const { method, params, id } = JSON.parse(line);
 	const reply = result => send({ id, result });
 	appendFileSync(process.env.LH_CODEX_FIXTURE_LOG, method + "\n");
+	assert.notEqual(method, "account/read", "Codex owns authentication; no account preflight is needed");
+	const error = readFileSync(process.env.LH_CODEX_FIXTURE_ERROR, "utf8");
+	if (error && (method === "turn/start" || method === "model/list")) {
+		send({ id, error: { code: -32000, message: error } });
+		continue;
+	}
 	switch (method) {
 		case "initialize": reply({}); break;
-		case "account/read": reply({ account: { type: readFileSync(process.env.LH_CODEX_FIXTURE_ACCOUNT, "utf8") } }); break;
 		case "config/read": reply({ config: { model_provider: "managed", model_providers: { managed: { requires_openai_auth: true } }, mcp_servers: { external: {} } } }); break;
 		case "model/list":
 			assert.equal(params.modelProvider, expectedProvider);
