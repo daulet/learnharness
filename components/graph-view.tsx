@@ -1014,8 +1014,8 @@ export function GraphView({
 	// True once the user has moved a control this mount: the server copy
 	// must never clobber a (possibly newer) local change.
 	const userTouched = useRef(false);
-	// True once the initial GET settled — saves are held back until then,
-	// so merely mounting never PUTs defaults over the server copy.
+	// Only save once the initial GET succeeds. Local controls still work if
+	// the stored settings could not be read.
 	const serverLoaded = useRef(false);
 	const savePending = useRef(false);
 	const changeSettings = (update: (cur: RenderSettings) => RenderSettings) => {
@@ -1027,27 +1027,28 @@ export function GraphView({
 			method: "PUT",
 			headers: { "content-type": "application/json" },
 			body: JSON.stringify(s),
+		}).then((res) => {
+			if (!res.ok) throw new Error(`HTTP ${res.status}`);
 		}).catch((err) => console.error("[graph] settings save failed:", err));
 	};
 	useEffect(() => {
 		fetch("/api/graph/render-settings")
-			.then((res) => (res.ok ? (res.json() as Promise<unknown>) : null))
+			.then((res) => {
+				if (!res.ok) throw new Error(`HTTP ${res.status}`);
+				return res.json() as Promise<unknown>;
+			})
 			.then((raw) => {
 				// Apply only if the user hasn't already moved a slider —
 				// if they outran the network, their change wins.
 				if (raw !== null && !userTouched.current) setSettings(sanitizeRenderSettings(raw));
-			})
-			.catch(() => {
-				// server unreachable → in-memory defaults keep working
-			})
-			.finally(() => {
 				serverLoaded.current = true;
 				// A change made during the fetch was held back — send now.
 				if (savePending.current) {
 					savePending.current = false;
 					saveToServer(settingsRef.current);
 				}
-			});
+			})
+			.catch((err) => console.error("[graph] settings load failed:", err));
 	}, []);
 	useEffect(() => {
 		if (!userTouched.current) return; // mount-run / server-apply: no save

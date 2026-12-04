@@ -1,6 +1,6 @@
 import { chainsForSelection, formatChainLine } from "@/src/core";
 import { newGraphContextMessage, type GraphContextPick } from "@/src/core";
-import { compactionInFlight, createChat, isTurnRunning, listChats, readSettingsRecord, stores, titleFromPrompt } from "@/src/server";
+import { ChatStorageError, compactionInFlight, createChat, isTurnRunning, listChats, readSettingsRecord, stores, titleFromPrompt } from "@/src/server";
 import type { ChatListItem } from "@/src/core";
 
 /** The session picker's list: record-derived summaries (phase, pending
@@ -11,12 +11,18 @@ import type { ChatListItem } from "@/src/core";
  *  (a running spinner per row would double-signal them), so busy means
  *  exactly "a teach turn is in flight". */
 export async function GET() {
-	const chats: ChatListItem[] = listChats().map((c) => ({
-		...c,
-		busy: isTurnRunning(c.id),
-		compacting: compactionInFlight(c.id),
-	}));
-	return Response.json({ chats });
+	const unreadable: string[] = [];
+	try {
+		const chats: ChatListItem[] = listChats((id) => unreadable.push(id)).map((c) => ({
+			...c,
+			busy: isTurnRunning(c.id),
+			compacting: compactionInFlight(c.id),
+		}));
+		return Response.json(unreadable.length ? { chats, unreadable } : { chats });
+	} catch (error) {
+		if (!(error instanceof ChatStorageError)) throw error;
+		return Response.json({ error: "Could not read the sessions directory." }, { status: 500 });
+	}
 }
 
 export async function POST(req: Request) {

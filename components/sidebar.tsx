@@ -421,6 +421,7 @@ function SessionsSidebar() {
 	const interactions = useInteractionLayers();
 	const { open, toggle } = useSidebar();
 	const [chats, setChats] = useState<ChatListItem[] | null>(null);
+	const [chatListError, setChatListError] = useState<string | null>(null);
 	const [query, setQuery] = useState("");
 	const [kindFilter, setKindFilter] = useState<SessionKindFilter>("all");
 	useEffect(() => {
@@ -488,11 +489,12 @@ function SessionsSidebar() {
 		refreshInFlightRef.current = true;
 		try {
 			const res = await fetch("/api/chats", { cache: "no-store" });
-			const d = (await res.json()) as { chats: ChatListItem[] };
-			setChats(d.chats);
+			if (!res.ok) throw new Error("Session list request failed");
+			const { chats, unreadable } = (await res.json()) as { chats: ChatListItem[]; unreadable?: string[] };
+			setChats(chats);
+			setChatListError(unreadable?.length ? `Could not read session files: ${unreadable.join(", ")}.` : null);
 		} catch {
-			// a transient failure keeps the last snapshot
-			setChats((prev) => prev ?? []);
+			setChatListError("Could not refresh the session list.");
 		} finally {
 			refreshInFlightRef.current = false;
 		}
@@ -998,6 +1000,11 @@ function SessionsSidebar() {
 				</div>
 				</div>
 
+				{chatListError && (
+					<div role="alert" className="mx-3 mt-2 break-words text-xs text-error">
+						{chatListError} <button type="button" className="underline" onClick={refresh}>Retry</button>
+					</div>
+				)}
 				{folderFailure && (
 					<div role="alert" data-testid="sidebar-folder-error" className="mx-3 mt-2 flex items-start gap-2 text-xs text-error">
 						<span className="min-w-0 flex-1">{folderFailure}</span>
@@ -1017,13 +1024,13 @@ function SessionsSidebar() {
 							{renderTree(tree ?? [], 0)}
 						</div>
 					)}
-					{rows === null ? (
+					{!chatListError && (rows === null ? (
 						<div className="px-4 py-4 text-xs text-muted-foreground">Loading…</div>
 					) : rows.length === 0 && (
 						<div className="px-4 py-4 text-xs text-muted-foreground">
 							{query.trim() ? "No sessions match." : "No sessions yet."}
 						</div>
-					)}
+					))}
 					{/* Empty space below the list: drop here to move out of all folders. */}
 					{organization && (
 						<div data-testid="sidebar-root-drop" aria-label="Move outside folders" data-drop-active={folderDrop.dropTarget === null}

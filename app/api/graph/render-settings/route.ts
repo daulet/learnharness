@@ -17,7 +17,12 @@ import { readRenderSettings, writeRenderSettings } from "@/src/server";
 export const dynamic = "force-dynamic";
 
 export async function GET() {
-	return Response.json(readRenderSettings());
+	try {
+		return Response.json(readRenderSettings());
+	} catch (error) {
+		console.error("[graph] could not read render settings", error);
+		return Response.json({ error: "Could not read the graph render settings." }, { status: 500 });
+	}
 }
 
 export async function PUT(request: Request) {
@@ -27,5 +32,10 @@ export async function PUT(request: Request) {
 	} catch {
 		return Response.json({ error: "invalid JSON body" }, { status: 400 });
 	}
-	return Response.json(writeRenderSettings(body));
+	try {
+		return Response.json(writeRenderSettings(body));
+	} catch (error) {
+		console.error("[graph] could not save render settings", error);
+		return Response.json({ error: "Could not save the graph render settings." }, { status: 500 });
+	}
 }

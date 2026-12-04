@@ -1,7 +1,20 @@
-import { compactionInFlight, deleteChatSession, getChat, isTurnRunning, sessionCoverage, sessionCost, stores, turnFailure, type ChatDeleteMode, pluginQuestionAvailabilityOf, reconcilePluginQuestionCompatibility, type QuestionTypeResolver, getPluginQuestionTypeResolver, getPluginHost, pluginProblemAvailabilityOf, type ProblemTypeResolver } from "@/src/server";
+import { ChatStorageError, compactionInFlight, deleteChatSession, getChat, isTurnRunning, sessionCoverage, sessionCost, stores, turnFailure, type ChatDeleteMode, pluginQuestionAvailabilityOf, reconcilePluginQuestionCompatibility, type QuestionTypeResolver, getPluginQuestionTypeResolver, getPluginHost, pluginProblemAvailabilityOf, type ProblemTypeResolver } from "@/src/server";
 import { pendingPluginQuestionOf, activeProblemOf } from "@/src/core";
 
-export async function GET(req: Request, { params }: { params: Promise<{ id: string }> }) {
+type ChatRoute = (req: Request, ctx: { params: Promise<{ id: string }> }) => Promise<Response>;
+
+function withChatStorageErrors(handle: ChatRoute): ChatRoute {
+	return async (req, ctx) => {
+		try {
+			return await handle(req, ctx);
+		} catch (error) {
+			if (!(error instanceof ChatStorageError)) throw error;
+			return Response.json({ error: "Could not access the session file." }, { status: 500 });
+		}
+	};
+}
+
+export const GET = withChatStorageErrors(async (req, { params }) => {
 	const { id } = await params;
 	if (new URL(req.url).searchParams.get("view") === "stats") {
 		// Stats refreshes don't adopt history or need plugin availability.
@@ -49,7 +62,7 @@ export async function GET(req: Request, { params }: { params: Promise<{ id: stri
 		compacting: compactionInFlight(id),
 		coverage: sessionCoverage(id),
 	});
-}
+});
 
 /**
  * Rename (2026-09-17): the header's click-to-edit title commits here.
@@ -58,7 +71,7 @@ export async function GET(req: Request, { params }: { params: Promise<{ id: stri
  * deliberately NOT bumped: a rename must not reorder the sidebar (same
  * rule as the settings PUT).
  */
-export async function PUT(req: Request, { params }: { params: Promise<{ id: string }> }) {
+export const PUT = withChatStorageErrors(async (req, { params }) => {
 	const { id } = await params;
 	if (!getChat(id)) return Response.json({ error: "Not found" }, { status: 404 });
 	const body = (await req.json().catch(() => null)) as { title?: unknown } | null;
@@ -68,7 +81,7 @@ export async function PUT(req: Request, { params }: { params: Promise<{ id: stri
 	const title = body.title.trim();
 	const record = stores.chatStore.renameChat(id, title);
 	return Response.json({ title: record.title });
-}
+});
 
 /**
  * DELETE /api/chats/[id]?mode=preserve-graph|delete-nodes — session deletion
@@ -90,7 +103,7 @@ export async function PUT(req: Request, { params }: { params: Promise<{ id: stri
  * response carries what was removed plus the new graphRevision (the
  * version stamp the UI polls to refetch clusters/layout).
  */
-export async function DELETE(req: Request, { params }: { params: Promise<{ id: string }> }) {
+export const DELETE = withChatStorageErrors(async (req, { params }) => {
 	const { id } = await params;
 	const mode = new URL(req.url).searchParams.get("mode");
 	if (mode !== "preserve-graph" && mode !== "delete-nodes") {
@@ -120,5 +133,5 @@ export async function DELETE(req: Request, { params }: { params: Promise<{ id: s
 		jobsRemoved: outcome.jobsRemoved,
 		graphRevision: outcome.graphRevision,
 	});
-}
+});
 
