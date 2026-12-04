@@ -36,7 +36,10 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { LEDGER_FILES, POSITIONS_FILE, SOURCES_FILE } from "../../config.ts";
 import { assertGraphFormat, ensureGraphFormat } from "./graph-format.ts";
-import { removeLeftoverTemps, writeFileAtomicSync } from "./atomic-write.ts";
+import { removeLeftoverTemps } from "./atomic-write.ts";
+import {
+	appendGraphText, graphFileValidated, graphTransaction, inGraphTransaction, markGraphFileValidated, readGraphText, replaceGraphText,
+} from "./graph-transaction.ts";
 import type {
 	GraphChain,
 	GraphNode,
@@ -52,34 +55,13 @@ import type { GraphStore } from "../core/ports.ts";
 // ─── JSONL primitives ────────────────────────────────────────────────────────
 
 function appendLine<T>(file: string, record: T): void {
-	fs.mkdirSync(path.dirname(file), { recursive: true });
-	ensureGraphFormat(); // the lazy format stamp (graph-format.ts)
-	fs.appendFileSync(file, `${JSON.stringify(record)}\n`, "utf-8");
-}
-
-function readRawLines(file: string): unknown[] {
-	let raw: string;
-	try {
-		raw = fs.readFileSync(file, "utf-8");
-	} catch {
-		return []; // no ledger yet — nothing has ever been emitted
-	}
-	const out: unknown[] = [];
-	for (const line of raw.split("\n")) {
-		const trimmed = line.trim();
-		if (trimmed.length === 0) continue;
-		try {
-			out.push(JSON.parse(trimmed));
-		} catch {
-			// Corrupt line: skip rather than fail the whole read — a torn
-			// append must never take the home graph down with it.
-		}
-	}
-	return out;
+	if (!inGraphTransaction()) fs.mkdirSync(path.dirname(file), { recursive: true });
+	ensureGraphFormat();
+	appendGraphText(file, `${JSON.stringify(record)}\n`);
 }
 
 function isRecord(v: unknown): v is Record<string, unknown> {
-	return typeof v === "object" && v !== null;
+	return typeof v === "object" && v !== null && !Array.isArray(v);
 }
 
 const isString = (v: unknown): v is string => typeof v === "string";
@@ -87,7 +69,23 @@ const isString = (v: unknown): v is string => typeof v === "string";
 /** Strict shape guards — anything not matching a W4 ledger shape is skipped. */
 function readValid<T>(file: string, isValid: (v: unknown) => v is T): T[] {
 	assertGraphFormat(); // honest refusal on a newer-stamped data dir
-	return readRawLines(file).filter(isValid);
+	const raw = readGraphText(file);
+	const out: T[] = [];
+	let number = 0;
+	for (const line of raw?.split("\n") ?? []) {
+		number++;
+		if (!line.trim()) continue;
+		let value: unknown;
+		try { value = JSON.parse(line); } catch { /* reported with the row location below */ }
+		if (isValid(value)) out.push(value);
+		else {
+			const message = `Invalid graph ledger record at ${file}:${number}`;
+			if (inGraphTransaction()) throw new Error(message);
+			console.warn(`${message}. Skipping this row for display.`);
+		}
+	}
+	markGraphFileValidated(file);
+	return out;
 }
 
 /** Provenance points are (chatId, messageId) pairs — message-granular. */
@@ -130,6 +128,10 @@ const isCoverageEntry = (v: unknown): v is CoverageEntry =>
 // ─── the port implementation ────────────────────────────────────────────────
 
 export const graphStore: GraphStore = {
+	transaction(body) {
+		assertGraphFormat();
+		return graphTransaction(body);
+	},
 	appendNode(node: GraphNode): void {
 		appendLine(LEDGER_FILES.nodes, node);
 	},
@@ -181,8 +183,8 @@ export const graphStore: GraphStore = {
 		let removed = 0;
 		for (const id of ids) if (Object.hasOwn(all, id)) { delete all[id]; removed++; }
 		if (removed === 0) return 0;
-		writeFileAtomicSync(SOURCES_FILE, JSON.stringify(all, null, "\t"));
-		removeLeftoverTemps(SOURCES_FILE); // crash leftovers would still hold the deleted sources
+		replaceGraphText(SOURCES_FILE, JSON.stringify(all, null, "\t"));
+		if (!inGraphTransaction()) removeLeftoverTemps(SOURCES_FILE); // crash leftovers would still hold the deleted sources
 		return removed;
 	},
 	/** Idempotent per startedAt — same discipline as chats.appendExtractionUsage. */
@@ -215,21 +217,21 @@ export const graphStore: GraphStore = {
 		coverage?: CoverageEntry[];
 		checkpoints?: SessionCheckpoint[];
 	}): void {
-		const files = {
-			nodes: LEDGER_FILES.nodes,
-			chains: LEDGER_FILES.chains,
-			coverage: LEDGER_FILES.coverage,
-			checkpoints: LEDGER_FILES.sessions,
-		} as const;
-		for (const [key, records] of Object.entries(next) as [keyof typeof files, unknown[]][]) {
-			const file = files[key];
-			fs.mkdirSync(path.dirname(file), { recursive: true });
-			// JSONL: one record per line, trailing newline — the reader
-			// must see exactly what appendLine would have written.
-			const body = records.map((record) => JSON.stringify(record)).join("\n") + (records.length > 0 ? "\n" : "");
-			writeFileAtomicSync(file, body);
-			removeLeftoverTemps(file); // crash leftovers would still hold the purged records
-		}
+		graphStore.transaction(() => {
+			const files = {
+				nodes: [LEDGER_FILES.nodes, graphStore.readNodes],
+				chains: [LEDGER_FILES.chains, graphStore.readChains],
+				coverage: [LEDGER_FILES.coverage, graphStore.readCoverage],
+				checkpoints: [LEDGER_FILES.sessions, graphStore.readCheckpoints],
+			} as const;
+			ensureGraphFormat();
+			for (const [key, records] of Object.entries(next) as [keyof typeof files, unknown[]][]) {
+				const [file, read] = files[key];
+				if (!graphFileValidated(file)) read();
+				const body = records.map(record => JSON.stringify(record) + "\n").join("");
+				replaceGraphText(file, body);
+			}
+		});
 	},
 };
 
@@ -239,28 +241,29 @@ export const graphStore: GraphStore = {
  *  handling (a browser commit must be able to detect "the graph changed
  *  underneath me"); reads just return the map. */
 function readPositionMap(): Record<string, Position> {
-	let raw: string;
-	try {
-		raw = fs.readFileSync(POSITIONS_FILE, "utf-8");
-	} catch {
-		return {}; // no ledger yet — nothing has ever settled
-	}
-	try {
-		const parsed: unknown = JSON.parse(raw);
-		if (!isRecord(parsed) || !isRecord(parsed.positions)) return {};
-		const out: Record<string, Position> = {};
-		for (const [id, value] of Object.entries(parsed.positions)) {
-			if (isPosition(value)) out[id] = { x: value.x, y: value.y };
-		}
-		return out;
-	} catch {
+	assertGraphFormat();
+	const raw = readGraphText(POSITIONS_FILE);
+	if (raw === undefined) {
+		markGraphFileValidated(POSITIONS_FILE);
 		return {};
 	}
+	const parsed = parseMap(raw, POSITIONS_FILE);
+	if (!isRecord(parsed.positions) || !Object.values(parsed.positions).every(isPosition)) throw new Error(`Invalid graph positions at ${POSITIONS_FILE}`);
+	markGraphFileValidated(POSITIONS_FILE);
+	return parsed.positions as Record<string, Position>;
 }
 
 function writePositionMap(positions: Record<string, Position>): void {
-	fs.mkdirSync(path.dirname(POSITIONS_FILE), { recursive: true });
-	writeFileAtomicSync(POSITIONS_FILE, JSON.stringify({ positions, updatedAt: new Date().toISOString() }, null, "\t"));
+	if (!graphFileValidated(POSITIONS_FILE)) readPositionMap();
+	if (!inGraphTransaction()) fs.mkdirSync(path.dirname(POSITIONS_FILE), { recursive: true });
+	replaceGraphText(POSITIONS_FILE, JSON.stringify({ positions, updatedAt: new Date().toISOString() }, null, "\t"));
+}
+
+function parseMap(raw: string, file: string): Record<string, unknown> {
+	let value: unknown;
+	try { value = JSON.parse(raw); } catch (cause) { throw new Error(`Invalid graph JSON at ${file}`, { cause }); }
+	if (!isRecord(value)) throw new Error(`Expected a graph JSON object at ${file}`);
+	return value;
 }
 
 const isPosition = (v: unknown): v is Position =>
@@ -270,29 +273,19 @@ const isPosition = (v: unknown): v is Position =>
  *  the usage log lives inside the record (like a chat's JSON file). */
 function readSourceMap(): Record<string, NotesSource> {
 	assertGraphFormat(); // honest refusal on a newer-stamped data dir
-	let raw: string;
-	try {
-		raw = fs.readFileSync(SOURCES_FILE, "utf-8");
-	} catch {
-		return {};
+	const raw = readGraphText(SOURCES_FILE);
+	if (raw === undefined) return {};
+	const parsed = parseMap(raw, SOURCES_FILE);
+	for (const [id, value] of Object.entries(parsed)) {
+		if (!isNotesSource(value) || value.id !== id) throw new Error(`Invalid graph source ${id} at ${SOURCES_FILE}`);
 	}
-	try {
-		const parsed: unknown = JSON.parse(raw);
-		if (!isRecord(parsed)) return {};
-		const out: Record<string, NotesSource> = {};
-		for (const [id, value] of Object.entries(parsed)) {
-			if (isNotesSource(value)) out[id] = value;
-		}
-		return out;
-	} catch {
-		return {};
-	}
+	return parsed as Record<string, NotesSource>;
 }
 
 function writeSourceMap(map: Record<string, NotesSource>): void {
-	fs.mkdirSync(path.dirname(SOURCES_FILE), { recursive: true });
-	ensureGraphFormat(); // the lazy format stamp (graph-format.ts)
-	writeFileAtomicSync(SOURCES_FILE, JSON.stringify(map, null, "\t"), { allowInPlaceFallback: true });
+	if (!inGraphTransaction()) fs.mkdirSync(path.dirname(SOURCES_FILE), { recursive: true });
+	ensureGraphFormat();
+	replaceGraphText(SOURCES_FILE, JSON.stringify(map, null, "\t"), true);
 }
 
 // ─── one-way purges at adapter load: dead ledgers are exactly the confusion
@@ -305,6 +298,7 @@ function writeSourceMap(map: Record<string, NotesSource>): void {
 		const file = path.join(/* turbopackIgnore: true */ graphDir, legacy);
 		try {
 			if (fs.existsSync(/* turbopackIgnore: true */ file)) {
+				assertGraphFormat(); // only known formats declare these files obsolete
 				fs.rmSync(file);
 				console.info(`[graph-store] purged legacy ledger: ${file}`);
 			}
@@ -314,5 +308,23 @@ function writeSourceMap(map: Record<string, NotesSource>): void {
 	}
 }
 
+function validStage(value: unknown): boolean {
+	const tokenFields = ["inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens", "cacheWrite1hTokens", "reasoningTokens"];
+	return isRecord(value) && isString(value.model) && Array.isArray(value.steps) && value.steps.every(step =>
+		isRecord(step) && tokenFields.every(key => step[key] === undefined || Number.isFinite(step[key])),
+	);
+}
+
+function validRun(value: unknown): boolean {
+	if (!isRecord(value) || !Number.isFinite(value.startedAt) || !isString(value.at) || !Number.isFinite(value.durationMs)) return false;
+	const stats = value.stats;
+	if (stats !== undefined && (!isRecord(stats) || !Number.isFinite(stats.nodes) ||
+		(stats.chains !== undefined && !Number.isFinite(stats.chains)) ||
+		(stats.droppedChains !== undefined && !Number.isFinite(stats.droppedChains)))) return false;
+	return isRecord(value.stages) && validStage(value.stages.extractor) && validStage(value.stages.auditor);
+}
+
 const isNotesSource = (v: unknown): v is NotesSource =>
-	isRecord(v) && isString(v.id) && isString(v.filePath) && isString(v.importedAt);
+	isRecord(v) && isString(v.id) && isString(v.filePath) && isString(v.importedAt) &&
+	(v.contentFp === undefined || isString(v.contentFp)) &&
+	(v.extractions === undefined || (Array.isArray(v.extractions) && v.extractions.every(validRun)));

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { it } from "node:test";
 import type { ChatStore, GraphStore } from "../src/core/ports.ts";
+import { graphSnapshot } from "../src/core/graph.ts";
 import { createPluginLearningData } from "../src/server/plugin-learning.ts";
 
 it("plugin learning reader preserves native data and provides reads only", () => {
@@ -8,9 +9,10 @@ it("plugin learning reader preserves native data and provides reads only", () =>
 	const nodes = [{ id: "node", name: "Evidence", statement: "Evidence", aliases: [], createdAt: "2026-01-01", provenance: [{ chatId: "chat_a", messageId: "message_a" }] }];
 	const sources = [{ id: "source", filePath: "/notes.pdf" }];
 	const checkpoints = [{ chatId: "chat_a", foldedAt: "2026-01-01" }];
+	const chatStore = { getChat: (id: string) => id === "chat_a" ? record : null, getChatSummary: (id: string) => id === "chat_a" ? { title: record.title } : null, listChats: () => [{ id: "chat_a", kind: "teach" }] } as unknown as ChatStore;
+	const graphStore = { readNodes: () => nodes, readChains: () => [], readCheckpoints: () => checkpoints, readCoverage: () => [], readSources: () => sources, readPositions: () => ({ node: { x: 1, y: 2 } }) } as unknown as GraphStore;
 	const reader = createPluginLearningData({ directory: "/learning", isBusy: () => true, isCompacting: () => false,
-		chatStore: { getChat: (id: string) => id === "chat_a" ? record : null, listChats: () => [{ id: "chat_a", kind: "teach" }] } as unknown as ChatStore,
-		graphStore: { readNodes: () => nodes, readChains: () => [], readCheckpoints: () => checkpoints, readCoverage: () => [], readSources: () => sources, readPositions: () => ({ node: { x: 1, y: 2 } }) } as unknown as GraphStore,
+		chatStore, graphStore, readGraph: () => graphSnapshot({ chatStore, graphStore }),
 		readMetadata: (name) => name === "format.json" ? { version: 1 } : { enabled: true },
 	});
 	assert.equal(reader.directory, "/learning");

@@ -99,6 +99,10 @@ export function deleteChatTraces(graphStore: GraphStore, chatId: string, mode: C
 /** The same provenance rules for a selected batch, with one ledger rewrite
  * rather than reparsing/rewriting the whole graph once per imported file. */
 export function deleteSourcesTraces(graphStore: GraphStore, sourceIds: ReadonlySet<string>, mode: ChatDeleteMode): ChatDeletionStats {
+	return graphStore.transaction(() => purgeSources(graphStore, sourceIds, mode));
+}
+
+function purgeSources(graphStore: GraphStore, sourceIds: ReadonlySet<string>, mode: ChatDeleteMode): ChatDeletionStats {
 	if (mode !== "preserve-graph" && mode !== "delete-nodes") {
 		throw new Error(`Unknown deletion mode: ${mode as string}`);
 	}
@@ -107,12 +111,14 @@ export function deleteSourcesTraces(graphStore: GraphStore, sourceIds: ReadonlyS
 	// are extraction state, not graph content (owner semantics: even
 	// preserve-graph deletes "the chat's coverage rows").
 	if (sourceIds.size === 0) return { ...EMPTY_STATS };
-	const coverage = graphStore.readCoverage().filter((row) => !sourceIds.has(row.chatId));
-	const checkpoints = graphStore.readCheckpoints().filter((row) => !sourceIds.has(row.chatId));
+	const allCoverage = graphStore.readCoverage();
+	const allCheckpoints = graphStore.readCheckpoints();
+	const coverage = allCoverage.filter((row) => !sourceIds.has(row.chatId));
+	const checkpoints = allCheckpoints.filter((row) => !sourceIds.has(row.chatId));
 	const stats: ChatDeletionStats = {
 		...EMPTY_STATS,
-		coverageRemoved: graphStore.readCoverage().length - coverage.length,
-		checkpointsRemoved: graphStore.readCheckpoints().length - checkpoints.length,
+		coverageRemoved: allCoverage.length - coverage.length,
+		checkpointsRemoved: allCheckpoints.length - checkpoints.length,
 	};
 
 	if (mode === "preserve-graph") {
@@ -280,14 +286,6 @@ export interface NodeDeletionStats {
 	chainsRemoved: number;
 }
 
-function nodeLinesOf(graphStore: GraphStore, nodeId: string): GraphNode[] {
-	return graphStore.readNodes().filter((line) => line.id === nodeId);
-}
-
-function chainLinesOf(graphStore: GraphStore, chainId: string): GraphChain[] {
-	return graphStore.readChains().filter((line) => line.id === chainId);
-}
-
 /**
  * Full-death one node (or one argument, by its arg_ id). Returns null
  * when no such node/chain exists (the orchestration maps that to 404);
@@ -295,6 +293,10 @@ function chainLinesOf(graphStore: GraphStore, chainId: string): GraphChain[] {
  * mtimes — the version stamp moves only when something really did).
  */
 export function deleteNodeTraces(graphStore: GraphStore, nodeId: string): NodeDeletionStats | null {
+	return graphStore.transaction(() => purgeNode(graphStore, nodeId));
+}
+
+function purgeNode(graphStore: GraphStore, nodeId: string): NodeDeletionStats | null {
 	const chainLines = graphStore.readChains();
 
 	// The argument branch: an arg_ id names a CHAIN, not a proposition —
@@ -312,8 +314,8 @@ export function deleteNodeTraces(graphStore: GraphStore, nodeId: string): NodeDe
 		return { chainsRemoved: chainLines.length - outChains.length };
 	}
 
-	const nodeLines = nodeLinesOf(graphStore, nodeId);
-	if (nodeLines.length === 0) return null;
+	const nodeLines = graphStore.readNodes();
+	if (!nodeLines.some(line => line.id === nodeId)) return null;
 
 	const outChains = chainLines.filter(
 		(line) => line.conclusion !== nodeId && !line.premises.includes(nodeId),
@@ -321,7 +323,7 @@ export function deleteNodeTraces(graphStore: GraphStore, nodeId: string): NodeDe
 
 	// Only the touched ledgers: the node's own lines always die (its file
 	// must move), everything else rewrites only when rows actually drop.
-	const outNodes = graphStore.readNodes().filter((line) => line.id !== nodeId);
+	const outNodes = nodeLines.filter((line) => line.id !== nodeId);
 	graphStore.rewriteLedgers({
 		nodes: outNodes,
 		...(outChains.length !== chainLines.length ? { chains: outChains } : {}),

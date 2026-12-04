@@ -1,9 +1,10 @@
 import * as fs from "node:fs";
+import { assertGraphFormat } from "../store/graph-format.ts";
 import { LEDGER_FILES, POSITIONS_FILE } from "../../config.ts";
 import type { GraphSnapshot } from "../core/contracts.ts";
 import type { GraphCostSummary } from "../core/cost-summary.ts";
 import { graphCostSummary } from "../core/cost-summary.ts";
-import { graphSnapshot } from "../core/graph.ts";
+import { readGraphSnapshot } from "./graph-snapshot.ts";
 import { birthSessionPartition } from "../core/session-clusters.ts";
 import {
 	deleteNodeTraces,
@@ -22,7 +23,7 @@ import { callCost } from "./pricing.ts";
 export function graphView(): GraphSnapshot {
 	const organization = stores.sourceOrganizationStore.read();
 	const names = Object.fromEntries(Object.entries(organization.placements).flatMap(([id, p]) => p.name === undefined ? [] : [[id, p.name]]));
-	return graphSnapshot(stores, names);
+	return readGraphSnapshot(names);
 }
 
 /** The graph view's cost surface (GET /api/graph/costs — the 2026-09 cost
@@ -55,6 +56,7 @@ export function graphCosts(): GraphCostSummary {
  *  carries it; the DELETE response returns it) to know clusters/layout
  *  must refetch — the "graph changed underneath me" signal. */
 export function graphRevision(): number {
+	assertGraphFormat();
 	let revision = 0;
 	for (const file of [
 		LEDGER_FILES.nodes,
@@ -63,11 +65,7 @@ export function graphRevision(): number {
 		LEDGER_FILES.coverage,
 		POSITIONS_FILE,
 	]) {
-		try {
-			revision = Math.max(revision, fs.statSync(file).mtimeMs);
-		} catch {
-			/* absent — nothing has ever written it */
-		}
+		revision = Math.max(revision, fs.statSync(file, { throwIfNoEntry: false })?.mtimeMs ?? 0);
 	}
 	return revision;
 }

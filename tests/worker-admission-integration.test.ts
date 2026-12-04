@@ -79,6 +79,7 @@ function memoryLedgers(): GraphStore {
 	const sources = new Map<string, ReturnType<GraphStore["readSources"]>[number]>();
 	let positions: ReturnType<GraphStore["readPositions"]> = {};
 	return {
+		transaction: body => body(),
 		appendNode: (value) => { nodes.push(value); }, readNodes: () => structuredClone(nodes),
 		appendChain: (value) => { chains.push(value); }, readChains: () => structuredClone(chains),
 		appendCoverage: (value) => { coverage.push(value); }, readCoverage: () => structuredClone(coverage),

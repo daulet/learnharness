@@ -11,6 +11,15 @@ export class SourceDeletionError extends Error {
 	constructor(message: string, public status = 400, public code = "invalid_source_deletion") { super(message); }
 }
 export interface SourceDeletionRequest { sourceIds: string[]; folderIds: string[]; deleteSessions: boolean }
+
+function requireReadableSessions(entries: SourceDirectory["sources"]): void {
+	for (const entry of entries) {
+		if (entry.unreadable) {
+			throw new SourceDeletionError(`Could not read session ${entry.id} for deletion.`, 500, "unreadable_session");
+		}
+	}
+}
+
 export function parseSourceDeletion(raw: unknown): SourceDeletionRequest {
 	if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new SourceDeletionError("Invalid source deletion request.");
 	const r = raw as Record<string, unknown>;
@@ -31,6 +40,7 @@ export function deleteSources(raw: unknown): SourceDirectory & { graphRevision: 
 	const request = parseSourceDeletion(raw);
 	const directory = sourceDirectory.read(); // validate organization before any destructive write
 	const targets = directory.sources.filter((s) => request.sourceIds.includes(s.id));
+	requireReadableSessions(targets);
 	if (targets.length && extractionStatuses().length) throw new SourceDeletionError("An extraction is running — try again when the activity dock drains.", 409, "extraction_running");
 	if (request.deleteSessions) for (const entry of targets) if (entry.kind === "chat") {
 		const blocker = runningWorkBlocker(entry.id);
@@ -38,8 +48,10 @@ export function deleteSources(raw: unknown): SourceDirectory & { graphRevision: 
 	}
 	// Clear the whole selected batch in one graph rewrite. Kept chats lose
 	// coverage/checkpoints too, so their unchanged messages can be re-extracted.
-	deleteSourcesTraces(stores.graphStore, new Set(targets.map((s) => s.id)), "delete-nodes");
-	stores.graphStore.deleteSources(new Set(targets.filter((s) => s.kind === "notes").map((s) => s.id)));
+	stores.graphStore.transaction(() => {
+		deleteSourcesTraces(stores.graphStore, new Set(targets.map((s) => s.id)), "delete-nodes");
+		stores.graphStore.deleteSources(new Set(targets.filter((s) => s.kind === "notes").map((s) => s.id)));
+	});
 	const removed = new Set(request.sourceIds.filter((id) => !directory.sources.some((s) => s.id === id)));
 	for (const entry of targets) {
 		if (entry.kind === "chat" && request.deleteSessions) {
@@ -83,6 +95,8 @@ function parseFolderDeletionScope(raw: unknown): FolderDeletionScope {
 function requireFolderDeletionScope(directory: SourceDirectory, folderId: string, expected: FolderDeletionScope) {
 	const actual = folderDeletionScope(directory, folderId);
 	if (!actual) throw new SourceDeletionError("This folder no longer exists.", 404, "not_found");
+	const chats = new Set(actual.chatIds);
+	requireReadableSessions(directory.sources.filter((s) => chats.has(s.id)));
 	const equalIds = (a: string[], b: string[]) => a.length === b.length && a.every((id, i) => id === b[i]);
 	if (actual.parentId !== expected.parentId || !equalIds(actual.folderIds, expected.folderIds)
 		|| !equalIds(actual.chatIds, expected.chatIds) || !equalIds(actual.noteIds, expected.noteIds)) {

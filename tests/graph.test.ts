@@ -707,7 +707,7 @@ describe("the merger (mergeFindings)", () => {
 // ─── store primitives ────────────────────────────────────────────────────────
 
 describe("graph ledger store", () => {
-	it("round-trips lines and skips corrupt / foreign-shaped lines (strict reads)", () => {
+	it("round-trips lines and skips corrupt / foreign-shaped lines (strict reads)", (t) => {
 		const node = {
 			id: "n_storetest",
 			name: "Store test",
@@ -717,6 +717,8 @@ describe("graph ledger store", () => {
 			provenance: [{ chatId: "chat_c", messageId: "m1" }],
 		};
 		graphStore.appendNode(node);
+		const originalSize = fs.statSync(LEDGER_FILES.nodes).size;
+		t.after(() => fs.truncateSync(LEDGER_FILES.nodes, originalSize));
 		// A torn append and a pre-name-pivot node (old schema: description, no
 		// name) — both skipped by the strict guard.
 		fs.appendFileSync(

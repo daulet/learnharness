@@ -153,6 +153,10 @@ export function mergeFindings(
 	deps: GraphDeps,
 	source: MergeSource,
 ): EmissionStats {
+	return deps.graphStore.transaction(() => applyFindings(chatId, findings, verdicts, deps, source));
+}
+
+function applyFindings(chatId: string, findings: SessionFindings, verdicts: AuditVerdicts, deps: GraphDeps, source: MergeSource): EmissionStats {
 	const { graphStore: ledgers } = deps;
 	const stats: EmissionStats = { nodes: 0, chains: 0 };
 
@@ -506,103 +510,58 @@ export function deriveView(graph: DerivedGraph): {
 
 // ─── the /api/graph payload ──────────────────────────────────────────────────
 
-/** Everything the home graph view needs, in one fetch (shape: contracts). */
-export function graphSnapshot(deps: GraphDeps, sourceNames: Readonly<Record<string, string>> = {}): GraphSnapshot {
-	const graph = getGraph(deps.graphStore);
-	// The canvas-facing lossy image: propositions + derived implication
-	// nodes, untyped arrows. `chains` (the stored truth) ride along for
-	// the chain table — it reads the truth, never the derived fan-out,
-	// never the derived fan-out.
+/** Geometry and provenance change only when the node or chain ledger changes. */
+export function graphStructure(graphStore: Pick<GraphStore, "readNodes" | "readChains">) {
+	const graph = getGraph(graphStore);
 	const view = deriveView(graph);
-	const nodes = view.nodes;
-
 	const nodeChats = new Map<string, Set<string>>();
-	const touch = (nodeId: string, chatId: string): void => {
-		let chats = nodeChats.get(nodeId);
-		if (!chats) {
-			chats = new Set();
-			nodeChats.set(nodeId, chats);
-		}
-		chats.add(chatId);
-	};
-	for (const node of nodes) {
-		for (const pt of node.provenance) touch(node.id, pt.chatId);
-	}
-	// Labels for every source the graph can point back at: real chats
-	// (title, deep-linkable) and imported notes files (path, static — the
-	// format-agnostic front door's provenance).
 	const sourceIds = new Set<string>();
-	for (const chats of nodeChats.values()) {
-		for (const id of chats) sourceIds.add(id);
+	for (const node of view.nodes) {
+		if (!node.provenance.length) continue;
+		const ids = nodeChats.get(node.id) ?? new Set<string>();
+		for (const point of node.provenance) {
+			ids.add(point.chatId);
+			sourceIds.add(point.chatId);
+		}
+		nodeChats.set(node.id, ids);
 	}
+	const clusters: Cluster[] = birthSessionPartition(graph.nodes)
+		.filter(community => community.members.length >= MIN_CLUSTER_SIZE)
+		.map(community => ({ id: community.id, label: null, members: community.members }));
+	attachImpToCommunities(clusters, graph.nodes, graph.chains);
+	return { ...view, propositions: graph.nodes, chains: graph.chains, clusters, nodeChats, sourceIds };
+}
+
+/** Read current labels and positions; callers supplying a precomputed structure own its arrays. */
+export function graphSnapshot(deps: GraphDeps, sourceNames: Readonly<Record<string, string>> = {}, structure = graphStructure(deps.graphStore)): GraphSnapshot {
+	const { nodeChats, sourceIds, clusters, ...view } = structure;
 	const sessions: Record<string, string> = {};
 	const fileSources: Record<string, string> = {};
-	// One read of the sources map per snapshot: readSources() re-reads and
-	// re-parses sources.json on every call.
-	const sourcePaths = new Map(deps.graphStore.readSources().map((s) => [s.id, s.filePath]));
+	const sourcePaths = new Map(deps.graphStore.readSources().map(s => [s.id, s.filePath]));
 	for (const id of sourceIds) {
-		const chat = deps.chatStore.getChat(id);
-		if (chat) {
-			sessions[id] = chat.title;
-			continue;
+		const chat = deps.chatStore.getChatSummary(id);
+		if (chat) sessions[id] = chat.title;
+		else {
+			const filePath = sourcePaths.get(id);
+			if (filePath !== undefined) fileSources[id] = filePath;
 		}
-		const filePath = sourcePaths.get(id);
-		if (filePath !== undefined) fileSources[id] = filePath;
 	}
-
 	const nodeSessions: Record<string, string[]> = {};
-	for (const [nodeId, chats] of nodeChats) {
-		const ids = [...chats].filter((id) => sessions[id] !== undefined || fileSources[id] !== undefined);
-		if (ids.length > 0) nodeSessions[nodeId] = ids;
+	for (const [nodeId, ids] of nodeChats) {
+		const resolved = [...ids].filter(id => Object.hasOwn(sessions, id) || Object.hasOwn(fileSources, id));
+		if (resolved.length) nodeSessions[nodeId] = resolved;
 	}
-
-	// BIRTH-SESSION CLUSTERS (wave 7, owner-locked 2026-09-23): embeddings
-	// are dead — a cluster is the SESSION THAT CREATED ITS PROPOSITIONS,
-	// derived on read from provenance (core/session-clusters.ts). The label
-	// is the session's NAME (chat title / file path): no LLM naming pass, no
-	// persisted partition to invalidate. MIN_CLUSTER_SIZE stays the hull
-	// presentation rule (a region needs >= 3 propositions for a hull). A
-	// birth session whose record is gone (deleted chat) keeps its members
-	// but renders unlabeled — honest, never guessed.
-	// PROPOSITIONS ONLY (owner, 2026-09-30): derived implication nodes
-	// never partition — the stored world clusters, its image follows.
-	const communities = birthSessionPartition(graph.nodes);
-	const clusters: Cluster[] = communities
-		.filter((community) => community.members.length >= MIN_CLUSTER_SIZE)
-		.map((community) => {
-			// Display names never replace the original provenance path.
-			const file = fileSources[community.id];
-			return {
-				id: community.id,
-				label: sessions[community.id] ?? (file === undefined ? null : sourceNames[community.id] ?? sourceFileLabel(file)),
-				members: community.members,
-			};
-		});
-	// IMP-NODE CLUSTER ASSIGNMENT (owner, 2026-09-30): majority among the
-	// premises' birth sessions, ties to the chain's own birth — attached
-	// AFTER the hull filter so a two-proposition community + its bundle
-	// never resurrects a hull (the filter counts propositions). Both
-	// cluster-membership consumers — the sim's centroid pull and the
-	// canvas's region rasterization — read it through this one list.
-	attachImpToCommunities(clusters, graph.nodes, graph.chains);
-
-	// Resting layout (Option A): the positions ledger, when the settle has
-	// ever run. Absent on a fresh graph — the view falls back to its own
-	// one-shot pass until the first merge writes the ledger.
 	const positions = deps.graphStore.readPositions();
-
 	return {
-		nodes,
-		propositions: graph.nodes,
-		edges: view.edges,
-		logicalEdges: view.logicalEdges,
-		impLinks: view.impLinks,
-		chains: graph.chains,
-		sessions,
-		fileSources,
-		nodeSessions,
-		clusters,
-		...(Object.keys(positions).length > 0 ? { positions } : {}),
+		...view, sessions, fileSources, nodeSessions,
+		clusters: clusters.map(cluster => {
+			const file = fileSources[cluster.id];
+			return {
+				...cluster,
+				label: sessions[cluster.id] ?? (file === undefined ? null : sourceNames[cluster.id] ?? sourceFileLabel(file)),
+			};
+		}),
+		...(Object.keys(positions).length ? { positions } : {}),
 	};
 }
 

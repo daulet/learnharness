@@ -25,6 +25,7 @@ export interface SourceEntry {
 	kind: "chat" | "notes" | "missing";
 	/** Read projection only; session records remain the source of truth. */
 	chatKind?: ChatKind;
+	unreadable?: true;
 	label: string | null;
 	createdAt: string | null;
 	filePath?: string;

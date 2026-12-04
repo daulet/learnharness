@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.dont_write_bytecode = True
 SCRIPTS = Path(__file__).resolve().parents[2] / "skills" / "learnharness" / "scripts"
@@ -107,6 +108,25 @@ class GraphTests(unittest.TestCase):
         self.write_json("graph/sources.json", {
             "src_notes": {"id": "src_notes", "filePath": "/never/open/these notes.md", "importedAt": "2026-02-15T00:00:00Z"},
         })
+
+    def test_refuses_pending_or_concurrent_graph_commit(self):
+        self.fixture()
+        self.write_json("graph/.graph-transaction.json", {"version": 1})
+        status, output, diagnostics = self.invoke("propositions")
+        self.assertEqual((status, output), (1, ""))
+        self.assertIn("pending", diagnostics)
+        (self.root / "graph/.graph-transaction.json").unlink()
+        read_graph = graph.load_graph
+
+        def change_after_read(root):
+            result = read_graph(root)
+            self.write_ledger("nodes", [node("changed")])
+            return result
+
+        with mock.patch.object(graph, "load_graph", change_after_read):
+            status, output, diagnostics = self.invoke("propositions")
+        self.assertEqual((status, output), (1, ""))
+        self.assertIn("changed during this read", diagnostics)
 
     def test_merge_nodes_first_identity_and_union(self):
         self.fixture()

@@ -41,7 +41,7 @@ import type {
 	SessionCheckpoint,
 	SessionFindings,
 } from "../src/core/contracts.ts";
-import type { GraphStore } from "../src/core/ports.ts";
+import { GraphCommitPendingError, type GraphStore } from "../src/core/ports.ts";
 import {
 	abortExtraction,
 	clearExtractionError,
@@ -90,7 +90,19 @@ function memoryLedgers() {
 	const coverage: CoverageEntry[] = [];
 	const sources = new Map<string, NotesSource>();
 	const positions = new Map<string, { x: number; y: number }>();
-		return {
+	return {
+		transaction<T>(body: () => T): T {
+			const saved = structuredClone({ nodes, chains, checkpoints, coverage, positions });
+			try { return body(); } catch (error) {
+				nodes.splice(0, nodes.length, ...saved.nodes);
+				chains.splice(0, chains.length, ...saved.chains);
+				checkpoints.splice(0, checkpoints.length, ...saved.checkpoints);
+				coverage.splice(0, coverage.length, ...saved.coverage);
+				positions.clear();
+				for (const [id, p] of saved.positions) positions.set(id, p);
+				throw error;
+			}
+		},
 		appendNode: (n: GraphNode) => void nodes.push(n),
 		readNodes: () => nodes.map((n) => ({ ...n })),
 		appendChain: (c: GraphChain) => void chains.push(c),
@@ -2690,15 +2702,27 @@ describe("notes import completion and retry reliability", () => {
 		assert.equal(ledgers.readSources()[0]!.extractions?.length, 2);
 	});
 
-	it("a merger failure after a node append is incomplete without rolling back that write", async () => {
+	it("a merger failure rolls back the node and checkpoint together", async () => {
 		const ledgers = memoryLedgers();
 		const broken = { ...ledgers, appendCheckpoint: () => { throw new Error("synthetic checkpoint failure after node append"); } };
 		await assert.rejects(make(broken).importNotes(input), incomplete("failed", 0));
-		assert.equal(ledgers.readNodes().length, 1, "already appended graph write retained even though merge never returned stats");
+		assert.equal(ledgers.readNodes().length, 0, "the failed checkpoint rolls back the node append");
 		assert.equal(ledgers.readSources()[0]!.extractions?.length, 1);
 	});
 
-	for (const seam of ["layout", "usage"] as const) it(`a post-merge ${seam} failure is not false success and reports committed stats`, async () => {
+	it("reports published graph changes with a failed import when materialization still needs recovery", async () => {
+		const ledgers = memoryLedgers();
+		let outer = true;
+		const broken: GraphStore = { ...ledgers, transaction<T>(body: () => T): T {
+			if (!outer) return body();
+			outer = false;
+			const result = ledgers.transaction(body);
+			throw new GraphCommitPendingError(result, new Error("held graph file"));
+		} };
+		await assert.rejects(make(broken).importNotes(input), incomplete("failed", 1));
+		assert.equal(ledgers.readSources()[0]!.extractions?.[0]?.stats?.nodes, 1);
+	});
+	for (const seam of ["layout", "usage"] as const) it(`a ${seam} failure reports only durable graph changes`, async () => {
 		const ledgers = memoryLedgers();
 		const originalUsage = ledgers.appendSourceUsage;
 		let failed = false;
@@ -2707,8 +2731,10 @@ describe("notes import completion and retry reliability", () => {
 				appendSourceUsage: (id, entry) => { if (!failed) { failed = true; throw new Error("synthetic usage failure"); } originalUsage(id, entry); },
 			}),
 		};
-		await assert.rejects(make(broken).importNotes(input), incomplete("failed", 1));
-		assert.equal(ledgers.readNodes().length, 1);
+		const committed = seam === "usage" ? 1 : 0;
+		await assert.rejects(make(broken).importNotes(input), incomplete("failed", committed));
+		assert.equal(ledgers.readNodes().length, committed);
+		assert.equal(ledgers.readCheckpoints().length, committed);
 		assert.equal(ledgers.readSources()[0]!.extractions?.length, 1);
 		await make(ledgers).importNotes(input);
 	});

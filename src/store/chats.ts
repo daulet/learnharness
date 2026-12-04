@@ -7,7 +7,7 @@
  * composition root (src/server/stores.ts); nothing else constructs it.
  */
 
-import * as fs from "node:fs";
+import fs from "node:fs";
 import * as path from "node:path";
 import { createHash } from "node:crypto";
 import { PATHS } from "../../config.ts";
@@ -18,10 +18,13 @@ import { CURRENT_CHAT_VERSION } from "../core/contracts.ts";
 import type { LhMessage } from "../core/native-messages.ts";
 import { activeProblemOf, danglingQuestionOf } from "../core/native-messages.ts";
 import { phaseAt3Lh } from "../core/phases.ts";
+import { fileVersion } from "./file-version.ts";
 import { removeLeftoverTemps, writeFileAtomicSync } from "./atomic-write.ts";
 
+const validId = /^[A-Za-z0-9_-]+$/;
+
 function chatFile(id: string): string {
-	if (!/^[A-Za-z0-9_-]+$/.test(id)) throw new Error(`Invalid chat id: ${id}`);
+	if (!validId.test(id)) throw new Error(`Invalid chat id: ${id}`);
 	return path.join(/* turbopackIgnore: true */ PATHS.chats, `${id}.json`);
 }
 
@@ -58,72 +61,107 @@ function createChat(title: string, kind?: "practice"): ChatRecord {
  *  A future-version guard lives on the read side (getChat). */
 function writeChat(record: ChatRecord): void {
 	writeFileAtomicSync(chatFile(record.id), JSON.stringify({ ...record, version: CURRENT_CHAT_VERSION }, null, "\t"), { allowInPlaceFallback: true });
+	summaries.delete(record.id);
+}
+
+export class ChatStorageError extends Error {
+	constructor(message: string, cause?: unknown) {
+		super(message, { cause });
+		this.name = "ChatStorageError";
+	}
+}
+
+const summaries = new Map<string, { version: string; summary: ChatSummary }>();
+const utf8 = new TextDecoder("utf-8", { fatal: true });
+
+function readChat(id: string): ChatRecord | "unsupported" | null {
+	if (!validId.test(id)) return null;
+	let bytes: Buffer;
+	try {
+		bytes = fs.readFileSync(chatFile(id));
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+		throw new ChatStorageError("Could not read the saved session.", error);
+	}
+	try {
+		const record = JSON.parse(utf8.decode(bytes));
+		if (typeof record?.version === "number" && record.version > CURRENT_CHAT_VERSION) {
+			console.error(`[chat ${id}] record stamped with schema version ${record.version} > ${CURRENT_CHAT_VERSION} — this app build is older; refusing to read it`);
+			return "unsupported";
+		}
+		if (record?.id !== id || typeof record.title !== "string" || typeof record.createdAt !== "string" ||
+			typeof record.updatedAt !== "string" || !Array.isArray(record.messages) ||
+			(record.version !== undefined && (!Number.isSafeInteger(record.version) || record.version < 1)) ||
+			(record.kind !== undefined && record.kind !== "teach" && record.kind !== "practice") ||
+			[record.tree, record.settings, record.imageSnapshots].some(v => v !== undefined && (v === null || typeof v !== "object" || Array.isArray(v))) ||
+			[record.turns, record.extractions, record.sideChats].some(v => v !== undefined && !Array.isArray(v)) ||
+			!record.messages.every((m: unknown) => m !== null && typeof m === "object" && "role" in m && typeof m.role === "string")) {
+			throw new Error("Invalid session record");
+		}
+		return record as ChatRecord;
+	} catch {
+		// JSON parser errors may quote the learner's transcript.
+		throw new ChatStorageError("The saved session is damaged and could not be read.");
+	}
 }
 
 function getChat(id: string): ChatRecord | null {
-	let parsed: unknown;
-	try {
-		parsed = JSON.parse(fs.readFileSync(/* turbopackIgnore: true */ chatFile(id), "utf-8"));
-	} catch {
-		return null;
-	}
-	// Honest refusal (owner ruling 2026-10-10): a record stamped NEWER than
-	// this build (the downgrade scenario) reads as absent, never misparsed —
-	// the next read-modify-write must not rewrite what it doesn't understand.
-	const v = (parsed as { version?: unknown }).version;
-	if (typeof v === "number" && v > CURRENT_CHAT_VERSION) {
-		console.error(`[chat ${id}] record stamped with schema version ${v} > ${CURRENT_CHAT_VERSION} — this app build is older; refusing to read it`);
-		return null;
-	}
-	return parsed as ChatRecord;
+	const record = readChat(id);
+	return record === "unsupported" ? null : record;
 }
 
-function listChats(): ChatSummary[] {
+function getChatSummary(id: string, onUnreadable?: (id: string) => void): ChatSummary | null {
 	try {
-		fs.mkdirSync(PATHS.chats, { recursive: true });
-		return fs
-			.readdirSync(/* turbopackIgnore: true */ PATHS.chats)
-			.filter((f) => f.endsWith(".json"))
-			.map((f) => getChat(f.slice(0, -5)))
-			.filter((r): r is ChatRecord => r !== null)
-			.map(({ messages, tree, turns, extractions, imageSnapshots: _imageSnapshots, sideChats: _sideChats, ...summary }) => {
-				// Per-record isolation (Wave B): a record whose messages fail the
-				// projection (e.g. pre-Wave-B UIMessage-format scratch — the
-				// zero-back-compat wipe makes these "corrupt") must not blank the
-				// whole sidebar — same isolation getChat's per-file catch gives.
-				try {
-					return {
-						// turns and extractions stay out of the list payload (list =
-						// summaries; usage aggregates ride the full record, the picker
-						// never needs them).
-						...summary,
-						// Normalized kind: absent record field reads as teach.
-						kind: summary.kind ?? "teach",
-						messageCount: messages.length,
-						// Record-derived status for the session picker: phase from the
-						// transcript's explicit events (probe_done concluded / verdict
-						// accepted — docs/archive/probe-teach-split.md §4), pending question
-						// from the native dangling-call scan. Wave D: both folds read
-						// the NATIVE record (core/phases.ts phaseAt3Lh +
-						// native-messages.ts danglingQuestionOf). Liveness (busy) is
-						// NOT record-derived — the API route merges it (ChatListItem).
-						phase: phaseAt3Lh(messages),
-						pendingQuestion: danglingQuestionOf(messages) !== null,
-						// Practice: a posed problem with no conclude (the sidebar's
-						// "Problem waiting"); false on teaching sessions, which
-						// have no problem tool.
-						pendingProblem: activeProblemOf(messages) !== null,
-					};
-				} catch (err) {
-					console.error(`[chat ${summary.id}] summary projection failed:`, err);
-					return null;
-				}
-			})
-			.filter((s) => s !== null)
-			.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
-	} catch {
-		return [];
+		const version = fileVersion(chatFile(id));
+		if (version === undefined) {
+			summaries.delete(id);
+			return null;
+		}
+		const cached = summaries.get(id);
+		if (cached && cached.version === version) return structuredClone(cached.summary);
+		const record = readChat(id);
+		if (!record || record === "unsupported") {
+			summaries.delete(id);
+			if (record === "unsupported") onUnreadable?.(id);
+			return null;
+		}
+		const { messages, id: chatId, title, createdAt, updatedAt, settings, version: schemaVersion } = record;
+		const summary = {
+			id: chatId, title, createdAt, updatedAt,
+			...(settings === undefined ? {} : { settings }),
+			...(schemaVersion === undefined ? {} : { version: schemaVersion }),
+			kind: record.kind ?? "teach",
+			messageCount: messages.length,
+			phase: phaseAt3Lh(messages),
+			pendingQuestion: danglingQuestionOf(messages) !== null,
+			pendingProblem: activeProblemOf(messages) !== null,
+		};
+		summaries.set(id, { version, summary });
+		return structuredClone(summary);
+	} catch (error) {
+		summaries.delete(id);
+		console.error(`[chat ${id}] ${error instanceof ChatStorageError ? error.message : "Could not read the saved session summary."}`);
+		onUnreadable?.(id);
+		return null;
 	}
+}
+
+function listChats(onUnreadable?: (id: string) => void): ChatSummary[] {
+	let files: string[];
+	try {
+		files = fs.readdirSync(/* turbopackIgnore: true */ PATHS.chats);
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") { summaries.clear(); return []; }
+		throw new ChatStorageError("Could not read the saved session directory.", error);
+	}
+	const ids = new Set(files.filter(name => name.endsWith(".json")).map(name => name.slice(0, -5)));
+	for (const id of summaries.keys()) if (!ids.has(id)) summaries.delete(id);
+	const list: ChatSummary[] = [];
+	for (const id of ids) {
+		const summary = getChatSummary(id, onUnreadable);
+		if (summary) list.push(summary);
+	}
+	return list.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
 }
 
 /** Persist the full native message list (the record IS the agent state —
@@ -208,13 +246,16 @@ function renameChat(id: string, title: string): ChatRecord {
  *  into a 404. The record's graph traces and jobs are the route's
  *  choreography (core/graph-deletion.ts), not the store's. */
 function deleteChat(id: string): boolean {
+	if (!getChat(id)) return false;
 	try {
 		fs.unlinkSync(chatFile(id));
+		summaries.delete(id);
 		removeLeftoverTemps(chatFile(id));
 		emit("chats-changed", {}); // only a real removal — the present-entry law
 		return true;
-	} catch {
-		return false; // never existed, already deleted, or unreadable — same answer
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+		throw new ChatStorageError("Could not delete the saved session.", error);
 	}
 }
 
@@ -246,6 +287,7 @@ function updateSideChats(id: string, update: (threads: SideChatThread[]) => Side
 export const chatStore: ChatStore = {
 	createChat,
 	getChat,
+	getChatSummary,
 	listChats,
 	saveMessages,
 	saveImageSnapshot,

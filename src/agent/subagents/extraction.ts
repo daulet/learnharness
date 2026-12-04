@@ -25,8 +25,8 @@ import type {
 	ExtractionStageUsage,
 	SessionFindings,
 } from "../../core/contracts.ts";
-import { getGraph, mergeFindings, type DerivedGraph, type EmissionStats, type GraphDeps } from "../../core/graph.ts";
-import type { GraphStore } from "../../core/ports.ts";
+import { getGraph, mergeFindings, type DerivedGraph, type EmissionStats, type GraphDeps, type MergeSource } from "../../core/graph.ts";
+import { GraphCommitPendingError, type GraphStore } from "../../core/ports.ts";
 import { emit } from "../../core/events.ts";
 import { settleGraphLayout } from "../../core/layout-settle.ts";
 import { batchRuns, coverageOf, messageViewLines } from "../../core/coverage.ts";
@@ -913,6 +913,14 @@ export function callUsage(usage: Usage): CallUsage {
 
 export function createExtractionPipeline(deps: ExtractionPipelineDeps): ExtractionPipeline {
 	const { chatStore, graphStore } = deps;
+	function mergeAndSettle(id: string, findings: SessionFindings, verdicts: AuditVerdicts, source: MergeSource): EmissionStats {
+		return graphStore.transaction(() => {
+			const stats = mergeFindings(id, findings, verdicts, { chatStore, graphStore }, source);
+			settleGraphLayout(graphStore);
+			return stats;
+		});
+	}
+
 	// Stage-engine resolution: a direct test value wins; otherwise the
 	// engineFor chain (role override → slot → nothing, resolved FRESH per
 	// stage call server-side) — the job runner's exact treatment. undefined
@@ -1207,6 +1215,12 @@ export function createExtractionPipeline(deps: ExtractionPipelineDeps): Extracti
 		else chatStore.appendExtractionUsage(run.chatId, entry);
 	}
 
+	function addStats(total: EmissionStats, delta: EmissionStats): void {
+		total.nodes += delta.nodes;
+		total.chains = (total.chains ?? 0) + (delta.chains ?? 0);
+		if (delta.droppedChains) total.droppedChains = (total.droppedChains ?? 0) + delta.droppedChains;
+	}
+
 	/** One chunk/batch JOB (per-chunk jobs, owner 2026-09-28): the registry
 	 *  entry's lifecycle — minted with its part, usage persisted per job
 	 *  (the ledger shows each chunk's cost), removed on any exit. The body
@@ -1216,15 +1230,24 @@ export function createExtractionPipeline(deps: ExtractionPipelineDeps): Extracti
 	async function runJob(
 		source: { id: string; kind: "chat" | "notes"; label?: string; part?: { i: number; n: number } },
 		body: (jobKey: string) => Promise<EmissionStats>,
+		committedTotal?: EmissionStats,
 	): Promise<EmissionStats> {
 		const jobKey = source.part ? `${source.id}#${source.part.i}` : source.id;
 		const t0 = performance.now();
+		let stats: EmissionStats | undefined;
 		try {
-			const stats = await body(jobKey);
+			stats = await body(jobKey);
+			if (committedTotal) addStats(committedTotal, stats);
 			persistRunUsage(jobKey, Math.round(performance.now() - t0), stats);
 			return stats;
 		} catch (err) {
-			persistRunUsage(jobKey, Math.round(performance.now() - t0), undefined);
+			if (!stats && err instanceof GraphCommitPendingError) {
+				// The job's only graph transaction returns EmissionStats. Its
+				// fsynced journal survives even when layout cannot be applied.
+				stats = err.committed as EmissionStats;
+				if (committedTotal) addStats(committedTotal, stats);
+			}
+			persistRunUsage(jobKey, Math.round(performance.now() - t0), stats);
 			throw err;
 		} finally {
 			finishExtraction(jobKey);
@@ -1242,15 +1265,11 @@ export function createExtractionPipeline(deps: ExtractionPipelineDeps): Extracti
 		let failed = 0;
 		for (const result of settled) {
 			if (result.status === "fulfilled") {
-				stats.nodes += result.value.nodes;
-				stats.chains! += result.value.chains ?? 0;
-				// Simplification maintenance, summed like appends — but ABSENT
-				// when nothing dropped (deep-equal pins read cleaner).
-				if (result.value.droppedChains)
-					stats.droppedChains = (stats.droppedChains ?? 0) + result.value.droppedChains;
+				addStats(stats, result.value);
 				continue;
 			}
 			const err = result.reason;
+			if (err instanceof GraphCommitPendingError) addStats(stats, err.committed as EmissionStats);
 			if (err instanceof Error && err.name === "AbortError") aborted = true;
 			else {
 				failed++;
@@ -1314,13 +1333,12 @@ export function createExtractionPipeline(deps: ExtractionPipelineDeps): Extracti
 								// Checkpoint the snapshotted messages. A later mutation changes
 								// the fingerprint and honestly makes the prose uncovered again.
 								const foldedAt = new Date().toISOString();
-								const batchStats = mergeFindings(chatId, findings, auditResult, { chatStore, graphStore }, {
+								const batchStats = mergeAndSettle(chatId, findings, auditResult, {
 									foldedAt,
 									coverage: batch
 										.filter((slot) => slot.tokens > 0)
 										.map((slot) => ({ chatId, fp: slot.fp, tokens: slot.tokens, foldedAt })),
 								});
-								settleGraphLayout(graphStore);
 								console.info(
 									`[extraction ${jobKey}] merged: ${batchStats.nodes} nodes, ${batchStats.chains ?? 0} chains`,
 								);
@@ -1570,25 +1588,16 @@ export function createExtractionPipeline(deps: ExtractionPipelineDeps): Extracti
 								setPhase(jobKey, "auditing", "notes", input.filePath, part);
 								const auditResult = await audit(jobKey, input.id, findings);
 								setPhase(jobKey, "merging", "notes", input.filePath, part);
-								const merged = mergeFindings(
+								const merged = mergeAndSettle(
 									id,
 									findings,
 									auditResult,
-									{ chatStore, graphStore },
 									{ foldedAt: input.importedAt },
 								);
-								// Capture the committed merge BEFORE layout/usage can fail.
-								mergedStats.nodes += merged.nodes;
-								mergedStats.chains! += merged.chains ?? 0;
-								if (merged.droppedChains)
-									mergedStats.droppedChains = (mergedStats.droppedChains ?? 0) + merged.droppedChains;
-								// The layout ledger evolves with each merge — the next
-								// snapshot fetch reflects every finished chunk.
-								settleGraphLayout(graphStore);
 								console.info(`[extraction ${jobKey}] merged: ${merged.nodes} nodes, ${merged.chains ?? 0} chains`);
 								return merged;
 							});
-						}),
+						}, mergedStats),
 					});
 				} catch (err) {
 					let failure = err;

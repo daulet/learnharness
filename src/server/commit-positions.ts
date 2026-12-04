@@ -33,7 +33,10 @@ const MAX_COORD = 1e6;
  */
 export function commitPositions(input: unknown): Record<string, Position> {
 	if (typeof input !== "object" || input === null) return {};
-	const raw = input as Record<string, unknown>;
+	return stores.graphStore.transaction(() => commit(input as Record<string, unknown>));
+}
+
+function commit(raw: Record<string, unknown>): Record<string, Position> {
 
 	// Only ids the canvas's world actually has: stored propositions plus
 	// the DERIVED arg_ implication nodes (deriveView of the current graph

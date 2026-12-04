@@ -77,12 +77,30 @@ def union_points(target, points):
             seen.add(key)
 
 
+def graph_revision(root):
+    # The app publishes a journal before mutating its files and removes it after
+    # replay. A commit that begins and ends during a read changes a file stamp.
+    stamps = []
+    for name in ("format.json", "nodes.jsonl", "chains.jsonl", "sources.json"):
+        try:
+            stat = safe_path(root, f"graph/{name}").stat()
+            stamps.append((stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns))
+        except FileNotFoundError:
+            stamps.append(None)
+    try:
+        safe_path(root, "graph/.graph-transaction.json").stat()
+    except FileNotFoundError:
+        return stamps
+    raise DataError("A graph update is pending. Open LearnHarness to finish it, then retry.")
+
+
 def load_graph(root):
     """Merge ledger lines using getGraph's first-identity/union semantics."""
-    stamp = read_json(root, "graph/format.json", missing=None)
-    if stamp is not None:
+    missing = object()
+    stamp = read_json(root, "graph/format.json", missing=missing)
+    if stamp is not missing:
         version = stamp.get("version") if isinstance(stamp, dict) else None
-        if isinstance(version, bool) or not isinstance(version, (int, float)) or version % 1:
+        if isinstance(version, bool) or not isinstance(version, (int, float)) or version % 1 or version < 1:
             raise DataError("graph/format.json: invalid graph format version")
         if version > 1:
             raise DataError(f"Graph format version {version} is newer than supported version 1; upgrade this skill")
@@ -260,8 +278,11 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         root = data_root(args.data_dir)
+        before = graph_revision(root)
         graph = load_graph(root)
         metadata = load_metadata(root) if args.command == "sessions" or args.format == "markdown" else {}
+        if before != graph_revision(root):
+            raise DataError("The graph changed during this read. Retry to read a consistent snapshot.")
         if args.command == "sessions":
             result = session_index(graph, metadata)
         elif args.command in ("propositions", "find"):

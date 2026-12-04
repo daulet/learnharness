@@ -1,8 +1,9 @@
 import type { PluginGraphFileData, PluginLearningData } from "../core/plugins.ts";
 import type { ChatStore, GraphStore } from "../core/ports.ts";
-import { graphSnapshot } from "../core/graph.ts";
+import type { GraphSnapshot } from "../core/contracts.ts";
 
 export interface PluginLearningDeps {
+	readGraph(): GraphSnapshot;
 	directory: string;
 	chatStore: ChatStore;
 	graphStore: GraphStore;
@@ -32,7 +33,7 @@ export function createPluginLearningData(deps: PluginLearningDeps): PluginLearni
 			if (typeof id !== "string" || !/^[A-Za-z0-9_-]+$/.test(id)) throw new Error("Invalid learning session id");
 			return deps.chatStore.getChat(id);
 		},
-		graph: () => graphSnapshot({ chatStore: deps.chatStore, graphStore: deps.graphStore }),
+		graph: () => deps.readGraph(),
 		readGraphFile: (name) => {
 			if (!Object.hasOwn(readers, name)) throw new Error("Unknown learning-data file");
 			return readers[name]();

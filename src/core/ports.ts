@@ -57,10 +57,12 @@ export interface ChatStore {
 	/** Create a session record; kind "practice" marks a practice session
 	 *  (absent = teach, the default). */
 	createChat(title: string, kind?: "practice"): ChatRecord;
-	/** The full record, or null if unknown id / corrupt file. */
+	/** The full record, or null for a missing or newer-format session. Read failures throw. */
 	getChat(id: string): ChatRecord | null;
 	/** All sessions, newest activity first (the sidebar's list view). */
-	listChats(): ChatSummary[];
+	listChats(onUnreadable?: (id: string) => void): ChatSummary[];
+	/** Display metadata. Unavailable records have no sidebar row or graph label. */
+	getChatSummary(id: string): ChatSummary | null;
 	/** Persist the full native message list (the record IS the agent
 	 * state — Wave B, owner-approved 2026-09-26). */
 	saveMessages(id: string, messages: LhMessage[]): void;
@@ -105,7 +107,20 @@ export interface ChatStore {
 // decides. The extraction pipeline is the sole writer; this read surface
 // stays.
 
+/** Publication succeeded; subsequent reads must finish applying the commit.
+ * The caller can account for its result while reporting incomplete work. */
+export class GraphCommitPendingError extends Error {
+	readonly committed: unknown;
+
+	constructor(committed: unknown, cause: unknown) {
+		super(`Graph changes were committed but could not be applied: ${cause instanceof Error ? cause.message : String(cause)}`, { cause });
+		this.committed = committed;
+	}
+}
+
 export interface GraphStore {
+	/** Synchronous graph reads and writes share a recoverable commit. Nested calls join it. */
+	transaction<T>(body: () => T): T;
 	/** Append one GraphNode (ids are unique — no merging needed). */
 	appendNode(node: GraphNode): void;
 	/** Raw node lines in append order. */

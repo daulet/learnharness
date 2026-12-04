@@ -10,7 +10,7 @@ fs.writeFileSync(process.env.LH_AUTH_FILE, "{}\n");
 const { DELETE } = await import("../app/api/graph/sources/route.ts");
 const { stores } = await import("../src/server/stores.ts");
 const { sourceDirectory } = await import("../src/server/source-organization.ts");
-const { SOURCE_ORGANIZATION_FILE } = await import("../config.ts");
+const { POSITIONS_FILE, SOURCE_ORGANIZATION_FILE } = await import("../config.ts");
 const { beginTurn, endTurn } = await import("../src/server/turn-liveness.ts");
 const { sessionCoverage } = await import("../src/server/chats.ts");
 const { coverageSlots } = await import("../src/core/coverage.ts");
@@ -103,16 +103,20 @@ it("explicit session deletion uses existing cleanup, including jobs, while other
 	assert.deepEqual(stores.graphStore.readNodes()[0]?.provenance.map((p) => p.chatId), ["b"]);
 	assert.deepEqual(sourceDirectory.read().organization.folders, []);
 });
-it("a swallowed session-unlink failure retains placement and folders, reports partial failure, and permits explicit retry", async () => {
+it("a session unlink failure retains placement and folders, reports partial failure, and permits explicit retry", async (t) => {
 	const chat = stores.chatStore.createChat("Cannot unlink yet");
 	stores.chatStore.saveMessages(chat.id, [{ id: "m", role: "user", content: "Keep these messages on failure.", timestamp: 1 }]);
 	const before = stores.chatStore.getChat(chat.id);
 	stores.graphStore.appendNode(node("chat_unique", [chat.id])); book("zero");
 	folders({ [chat.id]: { folderId: "inner" }, zero: { folderId: "inner" } });
 	const organization = fs.readFileSync(SOURCE_ORGANIZATION_FILE, "utf8");
-	const deleteChat = stores.chatStore.deleteChat;
+	const file = path.join(root, "chats", `${chat.id}.json`);
+	const unlink = fs.unlinkSync;
+	const failure = t.mock.method(fs, "unlinkSync", (target: fs.PathLike) => {
+		if (target === file) throw Object.assign(new Error("Session is locked"), { code: "EACCES" });
+		return unlink(target);
+	});
 	try {
-		stores.chatStore.deleteChat = () => false; // the store swallows unlink/I/O errors
 		const response = await remove([chat.id, "zero"], ["outer", "inner", "empty"], true);
 		assert.equal(response.status, 500);
 		assert.match((await response.json()).error, /Some entries may already have been removed/);
@@ -120,7 +124,7 @@ it("a swallowed session-unlink failure retains placement and folders, reports pa
 		assert.equal(fs.readFileSync(SOURCE_ORGANIZATION_FILE, "utf8"), organization, "no placement or selected folder is discarded on failed record removal");
 		assert.deepEqual(stores.graphStore.readNodes(), [], "earlier graph writes are honest partial progress");
 		assert.deepEqual(stores.graphStore.readSources(), [], "earlier imported-record removal is also partial progress");
-	} finally { stores.chatStore.deleteChat = deleteChat; }
+	} finally { failure.mock.restore(); }
 	assert.equal((await remove([chat.id, "zero"], ["outer", "inner", "empty"], true)).status, 200);
 	assert.equal(stores.chatStore.getChat(chat.id), null);
 	assert.deepEqual(sourceDirectory.read().organization, { version: 1, folders: [], placements: {} });
@@ -173,6 +177,29 @@ it("a batch rewrites graph ledgers and source metadata once, including opted-in 
 	assert.deepEqual(stores.graphStore.readNodes()[0]?.provenance.map((p) => p.chatId), ["keeper"]);
 	assert.deepEqual(stores.graphStore.readSources().map((s) => s.id), ["keeper"]);
 	for (const chat of chats) assert.equal(stores.chatStore.getChat(chat.id), null);
+});
+it("blocks downstream session deletion when a published graph purge still needs recovery", async t => {
+	const chat = stores.chatStore.createChat("Wait for the graph purge");
+	book("selected");
+	stores.graphStore.appendNode(node("n_selected", [chat.id, "selected"]));
+	stores.graphStore.writePositions({ n_selected: { x: 1, y: 2 } });
+	folders({ [chat.id]: { folderId: "inner" }, selected: { folderId: "inner" } });
+	const organization = fs.readFileSync(SOURCE_ORGANIZATION_FILE);
+	const rename = fs.renameSync;
+	const fault = t.mock.method(fs, "renameSync", (...[from, to]: Parameters<typeof fs.renameSync>) => {
+		if (to === POSITIONS_FILE) throw Object.assign(new Error("Held positions"), { code: "EACCES" });
+		rename(from, to);
+	});
+	assert.equal((await remove([chat.id, "selected"], [], true)).status, 500);
+	assert.ok(stores.chatStore.getChat(chat.id));
+	assert.deepEqual(fs.readFileSync(SOURCE_ORGANIZATION_FILE), organization);
+	assert.throws(() => stores.graphStore.readNodes(), { code: "EACCES" });
+	fault.mock.restore();
+	assert.equal((await remove([chat.id, "selected"], [], true)).status, 200);
+	assert.deepEqual(stores.graphStore.readNodes(), []);
+	assert.deepEqual(stores.graphStore.readPositions(), {});
+	assert.deepEqual(stores.graphStore.readSources(), []);
+	assert.equal(stores.chatStore.getChat(chat.id), null);
 });
 it("partial I/O failure is honest and retry cleans stale placement without touching other entries", async () => {
 	book("a"); book("b"); folders({ a: { folderId: "inner" } });
