@@ -54,17 +54,19 @@ type SessionViewSource = Omit<PluginSessionViewContext, "messages" | "transcript
   messages: readonly LhMessage[];
   transcript: readonly LhViewMessage[];
 };
-function freeze<T>(value: T): T {
+function freeze<T>(value: T): Immutable<T> {
   if (value && typeof value === "object") { for (const child of Object.values(value)) freeze(child); Object.freeze(value); }
-  return value;
+  return value as Immutable<T>;
 }
 /** Detach all data, but never clone/freeze the existing live opaque surface capability. */
 export function capturePluginSessionView(source: SessionViewSource): PluginSessionViewContext {
   const { input, ...rest } = source;
-  if (input.type === "unavailable") return freeze(structuredClone(source)) as unknown as PluginSessionViewContext;
+  if (input.type === "unavailable") return freeze(structuredClone({ ...rest, input }));
   const { surfaceTarget, ...data } = input;
-  const copy = freeze(structuredClone({ ...rest, input: data }));
-  return Object.freeze({ ...copy, input: Object.freeze({ ...copy.input, surfaceTarget }) }) as PluginSessionViewContext;
+  const { input: inputData, ...viewData } = structuredClone({ ...rest, input: data });
+  // Input already declares its recursive JSON fields readonly.
+  freeze(inputData);
+  return Object.freeze({ ...freeze(viewData), input: Object.freeze({ ...inputData, surfaceTarget }) });
 }
 /** Lazy for render-time disabled predicates; the chrome forces a fresh capture on click. */
 export function createPluginSessionActionContext(base: Omit<Extract<PluginActionContext, { surface: "session"; placement: "top-bar" }>, "view">,

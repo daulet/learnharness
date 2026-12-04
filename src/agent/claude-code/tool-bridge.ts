@@ -196,8 +196,8 @@ function closeHttpServer(server: http.Server): Promise<void> {
 	});
 }
 
-function toMcpConfig(port: number, authorization: string): string {
-	const server = { type: "http", url: `http://${LOOPBACK_HOST}:${port}/mcp`, headers: { Authorization: authorization } };
+function toMcpConfig(address: AddressInfo, authorization: string): string {
+	const server = { type: "http", url: `http://${address.address}:${address.port}/mcp`, headers: { Authorization: authorization } };
 
 	return JSON.stringify({ mcpServers: { [BRIDGE_SERVER_NAME]: server } });
 }
@@ -211,16 +211,16 @@ export async function createToolBridge(tools: Tool[], callbacks?: BridgeCallback
 	await mcpServer.connect(transport);
 
 	const httpServer = createHttpServer(transport, authorization);
-	let port: number;
+	let address: AddressInfo;
 	try {
-		({ port } = await listen(httpServer));
+		address = await listen(httpServer);
 	} catch (error) {
 		await mcpServer.close();
 		throw error;
 	}
 
 	return {
-		mcpConfig: toMcpConfig(port, authorization),
+		mcpConfig: toMcpConfig(address, authorization),
 		allowedTools: tools.map((tool) => `${MCP_TOOL_PREFIX}${tool.name}`),
 		waitForToolCalls: (count) => queue.waitFor(count),
 		resolveToolCall: (call, result) => queue.resolve(call, result),

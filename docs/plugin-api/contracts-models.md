@@ -71,6 +71,7 @@ One row of the providers surface.
 
 ```ts
 export interface CatalogProvider {
+    statusMessage?: string;
     id: string;
     envVar: string;
     keyPresent: boolean;
@@ -79,9 +80,16 @@ export interface CatalogProvider {
 
 **Member index** (including nested object members; inherited members are defined in the linked base types):
 
+- [statusMessage](#catalogprovider-statusmessage)
 - [id](#catalogprovider-id)
 - [envVar](#catalogprovider-envvar)
 - [keyPresent](#catalogprovider-keypresent)
+
+### CatalogProvider statusMessage
+
+```ts
+statusMessage?: string;
+```
 
 ### CatalogProvider id
 

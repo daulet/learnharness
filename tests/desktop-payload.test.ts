@@ -45,6 +45,7 @@ function withPayload(test: (fixture: {
 			write(`core-plugins/${id}/assets/font.woff`, "bundled-font");
 			write(`core-plugins/${id}/LICENSE`, "bundled-license");
 		}
+		write("scripts/subscription-sdk.mjs", fs.readFileSync(new URL("../scripts/subscription-sdk.mjs", import.meta.url), "utf8"));
 		write(path.join("scripts", "plugin-loader.cjs"), "exports.load = () => {};\n");
 		// Declaration generation is tested separately. This fixture tests payload
 		// curation, not the TypeScript compiler or the full application sources.
@@ -141,7 +142,7 @@ describe("desktop standalone payload", () => {
 			for (const file of runtime) assert.ok(fs.existsSync(path.join(root, STANDALONE, file)), file);
 			assert.ok(fs.existsSync(path.join(root, STANDALONE, ".next", "static", "runtime.js")));
 			assert.ok(fs.existsSync(path.join(root, STANDALONE, "public", "asset.txt")));
-			for (const asset of ["scripts/plugin-loader.cjs", "public/plugin-loader.js", "plugin-authoring/docs/plugin-authoring.md", "plugin-authoring/docs/plugin-question-contract.md", "plugin-authoring/docs/plugin-session-extension-contract.md", "plugin-authoring/docs/plugin-tree-contract.md", "plugin-authoring/types/index.d.ts", "plugin-authoring/examples/plugins/hello-plugin/dist/manifest.json", "plugin-authoring/examples/plugins/hello-plugin/dist/main.js", "plugin-authoring/SKILL.md", "plugin-authoring/README.md", "plugin-authoring/bundle.json", "plugin-authoring/tools/install-plugin-local.mjs", "plugin-authoring/docs/plugin-api/README.md", "plugin-authoring/plugins/flashcards/src/backend.cjs", "plugin-authoring/plugins/ui-showcase/src/gallery.ts", "public/plugin-authoring/learnharness-plugins.zip"]) {
+			for (const asset of ["scripts/plugin-loader.cjs", "scripts/subscription-sdk.mjs", "public/plugin-loader.js", "plugin-authoring/docs/plugin-authoring.md", "plugin-authoring/docs/plugin-question-contract.md", "plugin-authoring/docs/plugin-session-extension-contract.md", "plugin-authoring/docs/plugin-tree-contract.md", "plugin-authoring/types/index.d.ts", "plugin-authoring/examples/plugins/hello-plugin/dist/manifest.json", "plugin-authoring/examples/plugins/hello-plugin/dist/main.js", "plugin-authoring/SKILL.md", "plugin-authoring/README.md", "plugin-authoring/bundle.json", "plugin-authoring/tools/install-plugin-local.mjs", "plugin-authoring/docs/plugin-api/README.md", "plugin-authoring/plugins/flashcards/src/backend.cjs", "plugin-authoring/plugins/ui-showcase/src/gallery.ts", "public/plugin-authoring/learnharness-plugins.zip"]) {
 				assert.ok(fs.existsSync(path.join(root, STANDALONE, asset)), asset);
 			}
 		});
@@ -258,7 +259,7 @@ describe("desktop standalone payload", () => {
 			fs.rmSync(path.join(root, STANDALONE, asset));
 			const result = run();
 			assert.equal(result.status, 1);
-			assert.match(String(result.stderr), /prompt asset missing/);
+			assert.ok(String(result.stderr).includes(`runtime asset missing from the payload: ${asset}`));
 		});
 	});
 });

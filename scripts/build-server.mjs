@@ -67,7 +67,9 @@ for (const secret of ["auth.json", ...subscriptionSecrets, ".env", ".env.local"]
 // Runtime native plugin loader is deliberately outside Next's module graph.
 // Copy it explicitly: external plugin entries must be loaded by native Node,
 // not interpreted as build-time imports by webpack/Turbopack.
-copyTree(path.join(ROOT, "scripts", "plugin-loader.cjs"), path.join(STANDALONE, "scripts", "plugin-loader.cjs"));
+for (const script of ["plugin-loader.cjs", "subscription-sdk.mjs"]) {
+	copyTree(path.join(ROOT, "scripts", script), path.join(STANDALONE, "scripts", script));
+}
 try {
 	const core = path.join(ROOT, "core-plugins"), packagedCore = path.join(STANDALONE, "core-plugins");
 	validateCorePackages(ROOT, core);
@@ -138,6 +140,7 @@ for (const link of externalLinks(path.join(STANDALONE, ".next", "node_modules"))
 //    agent reads them from disk at request time).
 for (const asset of [
 	path.join("scripts", "plugin-loader.cjs"),
+	path.join("scripts", "subscription-sdk.mjs"),
 	path.join("public", "plugin-loader.js"),
 	path.join("src", "agent", "system-prompt.md"),
 	path.join("src", "agent", "prompts", "teacher", "20-teaching.md"),
@@ -145,7 +148,7 @@ for (const asset of [
 	path.join("src", "agent", "prompts", "side-chat", "90-style.md"),
 ]) {
 	if (!exists(path.join(STANDALONE, asset))) {
-		console.error(`[build-server] prompt asset missing from the trace: ${asset}`);
+		console.error(`[build-server] runtime asset missing from the payload: ${asset}`);
 		process.exit(1);
 	}
 }

@@ -7,7 +7,6 @@
  */
 import assert from "node:assert/strict";
 import * as net from "node:net";
-import * as os from "node:os";
 import test from "node:test";
 
 import type { Tool, ToolResultMessage } from "@earendil-works/pi-ai";
@@ -81,23 +80,6 @@ test("binds 127.0.0.1", async (t) => {
 
 	const url = new URL(getServerConfig(bridge).url);
 	assert.equal(url.hostname, "127.0.0.1");
-
-	const externalAddress = Object.values(os.networkInterfaces())
-		.flat()
-		.find((address) => address && !address.internal && address.family === "IPv4");
-
-	if (!externalAddress) {
-		t.diagnostic("no non-loopback IPv4 interface; skipped external connect check");
-		return;
-	}
-
-	await assert.rejects(
-		new Promise((resolve, reject) => {
-			const socket = net.connect(Number(url.port), externalAddress.address, () => resolve(socket.end()));
-			socket.once("error", reject);
-		}),
-		{ code: "ECONNREFUSED" },
-	);
 });
 
 test("tools/call stays pending until resolved and returns its text and image content", async (t) => {

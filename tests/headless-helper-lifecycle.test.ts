@@ -16,6 +16,9 @@ function deferred() {
 /** Production entry point, with only process/CDP transport mocked. No process,
  * browser, DNS lookup or socket is actually opened by this fixture. */
 function lifecycleFixture() {
+	// Select the packaged helper path even when the Electron binary is absent.
+	mock.property(process, "versions", { ...process.versions, electron: "fixture" });
+	mock.method(puppeteer, "launch", () => { throw new Error("Unexpected system Chrome fallback"); });
 	const killed: number[] = [];
 	const spawned = deferred(), heldLoad = deferred(), releaseLoad = deferred();
 	let pauseHandshake = false, connections = 0;
