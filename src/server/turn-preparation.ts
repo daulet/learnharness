@@ -5,7 +5,7 @@
  * never aborts preparation or another view.
  */
 import type { PiTurnHandle } from "./pi/ui-stream.ts";
-import { beginTurn, endTurn, handoffTurn, isTurnOwner } from "./turn-liveness.ts";
+import { beginTurn, endTurn, isTurnOwner } from "./turn-liveness.ts";
 import { registerTurn, runningTurn, settledTurnResponse, unregisterTurn } from "./turn-runs.ts";
 
 export interface TurnPreparation {
@@ -105,8 +105,6 @@ export function claimPreparingTurn(chatId: string): TurnPreparation | null {
 				realHandle.abort();
 				throw new Error("Turn preparation is no longer eligible for teacher handoff");
 			}
-			// No await between the ownership check, timestamp reset, and transfer.
-			handoffTurn(chatId, owner);
 			real = realHandle;
 			connectWaiting();
 		},
@@ -114,11 +112,9 @@ export function claimPreparingTurn(chatId: string): TurnPreparation | null {
 			if (finished) return;
 			finished = true;
 			connectWaiting();
-			// Keep the handle registered until liveness settlement, matching
-			// ordinary turns. Both deletions are fenced against a successor,
-			// including one admitted by a teacher TTL expiration.
-			endTurn(chatId, owner);
+			// A settlement observer may synchronously claim the next turn.
 			unregisterTurn(chatId, outer);
+			endTurn(chatId, owner);
 		},
 	};
 }

@@ -27,7 +27,7 @@ import {
 	steerLiveChat,
 	unregisterLiveAgent,
 } from "./jobs.ts";
-import { runPiTurn } from "./pi/ui-stream.ts";
+import { runPiTurn, type PiTurnHandle } from "./pi/ui-stream.ts";
 import { setFileAccessPolicy } from "../agent/tools/file-access.ts";
 import { fileAccessPolicy } from "./file-access.ts";
 import { collectToolCallIds } from "./pi/call-ids.ts";
@@ -47,7 +47,7 @@ import {
 	resolveRoleSpec,
 } from "../core/settings-resolution.ts";
 import { modelsNotConfigured, providerKeyMissing as providerKeyMissingEnvelope, ROLE_SLOT, type ModelSlotName, type ProviderKeyMissing } from "../core/settings.ts";
-import { beginTurn, endTurn, isTurnRunning } from "./turn-liveness.ts";
+import { beginTurn, endTurn, isTurnOwner, isTurnRunning } from "./turn-liveness.ts";
 import { claimPreparingTurn, type TurnPreparation } from "./turn-preparation.ts";
 import { applyParkedDismissal } from "./dismissal-park.ts";
 import { sideConversationEntries } from "../core/side-chat.ts";
@@ -501,12 +501,18 @@ export async function handleChatInput(
 	// input is the only steer appender; in-run delivery rides pi's own
 	// follow-up queue and never builds an input event at all.
 	let preparation: TurnPreparation | undefined;
+	const ordinaryOwner = {};
+	let ordinaryHandle: PiTurnHandle | undefined;
 	let turnClaimed = false;
 	let handedOff = false;
 	let inputSaved = false;
+	const ownsTurn = () => preparation ? preparation.isCurrent() : isTurnOwner(chatId, ordinaryOwner);
 	const releaseOwnership = () => {
 		if (preparation) preparation.finish();
-		else { endTurn(chatId); unregisterTurn(chatId); }
+		else {
+			if (ordinaryHandle) unregisterTurn(chatId, ordinaryHandle);
+			endTurn(chatId, ordinaryOwner);
+		}
 	};
 	// The entire owned region includes grading, persistence and construction.
 	// Every pre-handoff exit closes waiting views and releases its own claim.
@@ -576,7 +582,7 @@ export async function handleChatInput(
 	// One turn per chat, ever. A second request while a turn runs means a
 	// stale/remounted client raced a live one — letting it through would
 	// double-run the teacher and clobber the first turn's persist.
-	if (!preparation && !beginTurn(chatId)) {
+	if (!preparation && !beginTurn(chatId, ordinaryOwner)) {
 		console.info(`[chat ${chatId}] turn already in flight — request rejected`);
 		return Response.json({ error: "A turn is already running for this session" }, { status: 409 });
 	}
@@ -603,7 +609,6 @@ export async function handleChatInput(
 	// An automatic batch has not been admitted; refuse it without persisting
 	// its markers. Its existing caller retains/restores the queued work.
 	if (sideContextBlocked && isSubscriptionProvider(conversation.provider) && input.type === "steers") {
-		endTurn(chatId);
 		return new Response(sideBudgetError().message, { status: 400 });
 	}
 	// Only the learner/automatic input is write-ahead. Raw exchanges are
@@ -821,8 +826,7 @@ export async function handleChatInput(
 		// miss it. Registration also steers any pending registry markers into
 		// this run: a marker parked behind a just-answered quiz rides THIS
 		// run's first LLM call (the native replacement for continuation
-		// coalescing). Settlement still cannot beat the flow below: it needs
-		// a streamed response, which never happens inside the constructor.
+		// coalescing).
 		registerLiveAgent(chatId, constructed, input.type !== "steers" && input.type !== "continue",
 			input.type === "steers" ? new Set(appends.map((message) => message.id)) : undefined);
 		// Debug recorder run marker (owner, 2026-10-04): correlates the
@@ -860,22 +864,21 @@ export async function handleChatInput(
 			},
 			onSettleError: settlementErrorText,
 			onSettleFailure: (error, reportedErrorText) => {
-				if (preparation && !preparation.isCurrent()) return;
+				if (!ownsTurn()) return;
 				// POST only acknowledges acceptance; the submitter may attach
 				// after this turn has already failed and left the registry.
 				rememberTurnFailure(chatId, reportedErrorText ?? settlementErrorText(error));
 				try { applyParkedDismissal(stores.chatStore, chatId); }
 				catch (dismissalError) { console.error(`[chat ${chatId}] parked dismissal failed:`, dismissalError); }
-				finally { releaseOwnership(); unregisterLiveAgent(chatId); }
-				// The canonical save may have succeeded before later bookkeeping
-				// threw. Reconcile against actual durability, never replay input
-				// merely because usage/extraction/other settlement work failed.
-				const persisted = stores.chatStore.getChat(chatId)?.messages ?? [];
-				reconcileUserSteers(chatId, persisted);
-				settleSteers(chatId, persisted, true, constructed);
+				unregisterLiveAgent(chatId);
+				try {
+					const persisted = stores.chatStore.getChat(chatId)?.messages ?? [];
+					reconcileUserSteers(chatId, persisted);
+					settleSteers(chatId, persisted, true, constructed);
+				} finally { releaseOwnership(); }
 			},
 			onFinish: (turnMessages, isAborted) => {
-				if (preparation && !preparation.isCurrent()) return;
+				if (!ownsTurn()) return;
 				// Wave B: append only messages past the temporary agent prefix.
 				// Retry's saved record still includes its earlier failed attempts.
 				// Unadmitted reference entries cannot become delivery watermarks
@@ -914,11 +917,6 @@ export async function handleChatInput(
 				// subsequent fetch reads the dismissal already in the record
 				// (the same ordering law as persistTurn itself).
 				applyParkedDismissal(stores.chatStore, chatId);
-				// Any helper activity after the last model call stays pending;
-				// settlement never injects it behind the agent's context.
-				// LAST: a poller that sees not-in-flight must read an already-persisted
-				// record — endTurn only after persistTurn has done its job.
-				releaseOwnership();
 				// Wave C steer settlement: the live agent is dead (no more
 				// followUp handoffs) - reconcile the steer registry against
 				// what this run actually persisted (in-run injections
@@ -930,6 +928,7 @@ export async function handleChatInput(
 				// ones stay parked for the chat's next run (the registry is the
 				// stranding safety net — the agent's undrained copy died above).
 				reconcileUserSteers(chatId, stamped);
+				releaseOwnership();
 				// THE SETTLE KICK (owner round 14): the turn settled — if the
 				// projection is now over threshold, the summary starts in the
 				// background, INSIDE the learner's reading/answering pause
@@ -965,13 +964,15 @@ export async function handleChatInput(
 					}, chatId);
 			},
 		});
-		// The turn is now a live background object: register it so any view
-		// can reattach (GET /api/chats/[id]/stream) or remotely abort it
-		// (POST /api/activity/abort, kind "turn"). Registration after the
-		// runPiTurn call is race-free: the agent loop only ticks in later
-		// microtasks, so settle (and thus unregister) cannot beat us here.
-		if (preparation) preparation.handoff(handle);
-		else registerTurn(chatId, handle);
+		// Publish the handle for reattachment and remote abort. A synchronous
+		// startup failure may already have settled and released this claim.
+		if (ownsTurn()) {
+			if (preparation) preparation.handoff(handle);
+			else {
+				ordinaryHandle = handle;
+				registerTurn(chatId, handle);
+			}
+		}
 		handedOff = true;
 		// CONNECTION DIET B (owner, 2026-10-10 — the parallel-session freeze
 		// postmortem): the POST no longer holds the turn's SSE stream open for
@@ -1013,10 +1014,10 @@ export async function handleChatInput(
 	} finally {
 		if (turnClaimed && !handedOff) {
 			try {
-				if (!preparation || preparation.isCurrent()) applyParkedDismissal(stores.chatStore, chatId);
+				if (ownsTurn()) applyParkedDismissal(stores.chatStore, chatId);
 			} catch (err) { console.error(`[chat ${chatId}] parked dismissal failed:`, err); }
 			finally {
-				if (!preparation || preparation.isCurrent()) unregisterLiveAgent(chatId);
+				if (ownsTurn()) unregisterLiveAgent(chatId);
 				releaseOwnership();
 			}
 		}

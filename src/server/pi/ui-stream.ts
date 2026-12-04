@@ -121,7 +121,7 @@ export interface PiTurnHandle {
 	 *  until the turn settles (ending [DONE]). Cancelling it detaches the
 	 *  view only — the turn runs on. */
 	subscribe(): ReadableStream<Uint8Array>;
-	/** The remote kill — the ONLY way a running turn dies early: sawAbort +
+	/** Request cancellation, including at the teacher deadline: sawAbort +
 	 *  agent.abort(); the loop's agent_end does the rest (the settle seam
 	 *  persists the partial transcript to every listener). */
 	abort(): void;
@@ -217,6 +217,7 @@ export function runPiTurn(spec: PiTurnSpec): PiTurnHandle {
 		if (settled) return;
 		// Order to the very end: the last pending snapshot precedes [DONE].
 		flushPending();
+		clearTimeout(deadline);
 		settled = true;
 		for (const sub of subscribers) sub.done();
 		subscribers.clear();
@@ -274,6 +275,16 @@ export function runPiTurn(spec: PiTurnSpec): PiTurnHandle {
 	agent.subscribe((event) => {
 		if (!requestCycle?.hold(event)) handle(event);
 	});
+
+	const abort = () => {
+		if (settled || sawAbort) return;
+		sawAbort = true;
+		requestCycle?.abort();
+		agent.abort();
+	};
+	// A slow or uncooperative teacher still owns its effects until settlement.
+	const deadline = setTimeout(abort, 30 * 60_000);
+	deadline.unref();
 
 	void (async () => {
 		try {
@@ -348,20 +359,14 @@ export function runPiTurn(spec: PiTurnSpec): PiTurnHandle {
 					if (settled) sub.done();
 				},
 				cancel() {
-					// THE OWNER RULING (2026-09-25): a view leaving NEVER kills
-					// the turn — only the explicit abort channel does. The turn
-					// runs on; the compacted log keeps the state for the next view.
+					// A disconnected view can reattach and replay the compacted
+					// log. Cancellation belongs to Stop and the teacher deadline.
 					if (sub) subscribers.delete(sub);
 				},
 			});
 			return stream;
 		},
-		abort() {
-			if (settled) return;
-			sawAbort = true;
-			requestCycle?.abort();
-			agent.abort();
-		},
+		abort,
 	};
 }
 

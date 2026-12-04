@@ -133,7 +133,7 @@ describe("private turn preparation ownership", () => {
 		});
 	}
 
-	it("preparation cannot expire at 30 minutes, even when aborted; teacher handoff resets its TTL", () => {
+	it("preparation holds its claim through a slow grader, handoff, and abort until settlement", () => {
 		const id = chatId();
 		const originalNow = Date.now;
 		let now = 1_000;
@@ -146,11 +146,12 @@ describe("private turn preparation ownership", () => {
 			assert.equal(beginTurn(id), false);
 			const real = teacher();
 			prep.handoff(real.handle);
-			assert.equal(isTurnRunning(id), true, "teacher gets a fresh start timestamp");
+			assert.equal(isTurnRunning(id), true);
 			now += 29 * 60_000;
 			assert.equal(isTurnRunning(id), true);
 			now += 2 * 60_000;
-			assert.equal(isTurnRunning(id), false, "existing teacher TTL resumes after transfer");
+			assert.equal(isTurnRunning(id), true, "the executing teacher still owns the session");
+			assert.equal(beginTurn(id), false);
 		} finally { prep.finish(); Date.now = originalNow; }
 
 		const aborted = claimPreparingTurn(id)!;
@@ -163,25 +164,18 @@ describe("private turn preparation ownership", () => {
 		} finally { aborted.finish(); Date.now = originalNow; }
 	});
 
-	it("finish is owner-fenced and idempotent, including an expired teacher's late cleanup", () => {
+	it("a previously released teacher cannot clean up a successor", () => {
 		const id = chatId();
-		const originalNow = Date.now;
-		let now = 1_000;
-		Date.now = () => now;
 		const prep = claimPreparingTurn(id)!;
-		const real = teacher();
-		prep.handoff(real.handle);
-		now += 31 * 60_000;
+		prep.handoff(teacher().handle);
+		endTurn(id);
 		const successor = claimPreparingTurn(id)!;
 		try {
-			assert.ok(successor);
-			const nextHandle = runningTurn(id);
 			assert.equal(prep.isCurrent(), false);
 			prep.finish(); prep.finish();
-			assert.equal(runningTurn(id), nextHandle);
 			assert.equal(successor.isCurrent(), true);
 			assert.equal(isTurnRunning(id), true);
-		} finally { prep.finish(); successor.finish(); Date.now = originalNow; }
+		} finally { successor.finish(); }
 	});
 
 	it("settlement announces once and cannot unregister a successor admitted by a settlement listener", () => {

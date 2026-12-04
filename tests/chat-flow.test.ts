@@ -14,9 +14,8 @@
  */
 
 import assert from "node:assert/strict";
-import * as fs from "node:fs";
-import * as path from "node:path";
-import { after, describe, it } from "node:test";
+import "./helpers/isolated-learning-data.ts";
+import { describe, it } from "node:test";
 import {
 	createFauxCore,
 	fauxAssistantMessage,
@@ -28,8 +27,9 @@ import {
 import { createTeacherAgent } from "../src/agent/teacher-agent.ts";
 import { createTeacherTools } from "../src/agent/tools.ts";
 import { handleChatInput, handleChatRequest } from "../src/server/chat-handler.ts";
-import { effectiveSettings } from "../src/server/stores.ts";
 import { isTurnRunning } from "../src/server/turn-liveness.ts";
+import { claimPreparingTurn, type TurnPreparation } from "../src/server/turn-preparation.ts";
+import { subscribe } from "../src/core/events.ts";
 import { deliverJobResult, registerLiveAgent, setTurnRunner, steerLiveChat, unregisterLiveAgent } from "../src/server/jobs.ts";
 import { SessionModel } from "../components/session-core.ts";
 import { buildSubagentSteer } from "../src/core/contracts.ts";
@@ -43,13 +43,11 @@ import type { PiEngine } from "../src/agent/models.ts";
 import type { LhMessage } from "../src/core/native-messages.ts";
 
 // Route-level pin (the chat-birth-stamp pattern): the dismiss route's
-// handler, driven directly. Env is the runner's (the same the static
-// store imports already resolved under).
+// handler, driven directly against the same isolated store.
 const dismissRoute = await import("../app/api/chats/[id]/dismiss/route.ts");
 const steerRoute = await import("../app/api/chats/[id]/steer/route.ts");
 const streamRoute = await import("../app/api/chats/[id]/stream/route.ts");
 const recordRoute = await import("../app/api/chats/[id]/route.ts");
-import { PATHS } from "../config.ts";
 
 // The key-presence turn gate (provider-key interlude, 2026-09-25): scripted
 // turns pin openrouter per chat — the gate reads env-first truth, so the
@@ -263,22 +261,10 @@ function createConfiguredChat(title: string) {
 	return chat;
 }
 
-const createdChats: string[] = [];
-after(() => {
-	for (const id of createdChats) {
-		try {
-			fs.unlinkSync(path.join(PATHS.chats, `${id}.json`));
-		} catch {
-			/* already gone */
-		}
-	}
-});
-
 describe("teacher chat flow (scripted model)", () => {
 	it("quiz tool call persists as a pending part; the answer continues the lesson", async () => {
 		const { engine, calls } = scriptedTeacher(defaultLesson);
 		const chat = createConfiguredChat("Test: solar system");
-		createdChats.push(chat.id);
 
 		// ── Turn 1: learner opens with a topic; teacher probes with a quiz ──
 		await drainTurn(post(chat.id, { type: "text", text: "teach me the solar system" }), agentFactory(engine));
@@ -361,7 +347,6 @@ describe("teacher chat flow (scripted model)", () => {
 
 	it("refuses malformed inputs with a clean 400 — no liveness effects, no lockout", async () => {
 		const chat = createConfiguredChat("Test: malformed input");
-		createdChats.push(chat.id);
 
 		// A text event with no text: refused at the parse boundary.
 		const res = await handleChatRequest(post(chat.id, { type: "text" }), agentFactory(scriptedTeacher(defaultLesson).engine));
@@ -395,7 +380,6 @@ describe("teacher chat flow (scripted model)", () => {
 		// the dock would silently die.
 		const { engine } = scriptedTeacher(defaultLesson);
 		const chat = createConfiguredChat("Test: protocol pin");
-		createdChats.push(chat.id);
 		const body = await drainTurn(post(chat.id, { type: "text", text: "quiz me" }), agentFactory(engine));
 		const events = eventsOf(body);
 		const callSeen = events.findIndex(
@@ -419,7 +403,6 @@ describe("teacher chat flow (scripted model)", () => {
 		// view messages shared one React key, and the client crashed (live,
 		// 2026-09-26: steer_job_muhlokbf_84e9373c in chat_muhlcltz).
 		const chat = createConfiguredChat("Test: wake single-copy");
-		createdChats.push(chat.id);
 		// Seed a plain-text turn (no dangling question — waitForIdle must pass).
 		const seed = scriptedTeacher(() => [() => fauxAssistantMessage([fauxText("On it — dispatched the researcher.")])]);
 		await drainTurn(post(chat.id, { type: "text", text: "research it" }), agentFactory(seed.engine));
@@ -470,7 +453,6 @@ describe("teacher chat flow (scripted model)", () => {
 		// for run end (follow-ups) can never fire mid-lesson: the question
 		// stopper pre-empts that poll at exactly the moments a run DOES end.
 		const chat = createConfiguredChat("Test: mid-run steering");
-		createdChats.push(chat.id);
 
 		// Step 1 (gated): a non-question tool — an unknown name yields an
 		// error toolResult WITHOUT terminating, so the run continues. Step 2:
@@ -628,7 +610,6 @@ describe("teacher chat flow (scripted model)", () => {
 		const gate = new Promise<void>((r) => (release = r));
 		const engine = gatedTeacher(gate);
 		const chat = createConfiguredChat("Test: view cancel");
-		createdChats.push(chat.id);
 
 		const res = await handleChatRequest(post(chat.id, { type: "text", text: "hold my turn" }), agentFactory(engine));
 		assert.equal(res.status, 200);
@@ -686,7 +667,6 @@ describe("teacher chat flow (scripted model)", () => {
 		const { engine, calls } = scriptedTeacher(steps);
 
 		const chat = createConfiguredChat("Test: bad quiz retry");
-		createdChats.push(chat.id);
 		const body = await drainTurn(post(chat.id, { type: "text", text: "quiz me" }), agentFactory(engine));
 
 		// WIRE pin (the live modal-realism crash): the invalid call's execution
@@ -754,7 +734,6 @@ describe("teacher chat flow (scripted model)", () => {
 		const { engine } = scriptedTeacher(() => steps);
 
 		const chat = createConfiguredChat("Test: string options");
-		createdChats.push(chat.id);
 		const body = await drainTurn(post(chat.id, { type: "text", text: "quiz me" }), agentFactory(engine));
 
 		const events = eventsOf(body);
@@ -793,7 +772,6 @@ describe("teacher chat flow (scripted model)", () => {
 		]);
 
 		const chat = createConfiguredChat("Test: parallel quizzes");
-		createdChats.push(chat.id);
 		const body = await drainTurn(post(chat.id, { type: "text", text: "quiz me twice" }), agentFactory(engine));
 
 		// (B) wire determinism: question tools execute sequentially, so the
@@ -826,7 +804,6 @@ describe("teacher chat flow (scripted model)", () => {
 describe("chat store", () => {
 	it("round-trips and lists chats", async () => {
 		const chat = chatStore.createChat("Store test");
-		createdChats.push(chat.id);
 		chatStore.saveMessages(chat.id, [{ id: "m1", role: "user", content: "hi", timestamp: 1 } as never]);
 		const loaded = chatStore.getChat(chat.id)!;
 		assert.equal(loaded.messages.length, 1);
@@ -835,7 +812,6 @@ describe("chat store", () => {
 
 	it("persist the per-chat model settings (replace-whole, no updatedAt churn)", async () => {
 		const chat = chatStore.createChat("Settings test");
-		createdChats.push(chat.id);
 		const before = chatStore.getChat(chat.id)!.updatedAt;
 		chatStore.saveSettings(chat.id, { model: { provider: "openrouter", id: "z-ai/glm-5.3-flash" }, thinkingLevel: "high" });
 		const saved = chatStore.getChat(chat.id)!;
@@ -852,7 +828,6 @@ describe("canonical persistence failures", () => {
 	it("refuses a failed input save without building an agent or leaving a live turn", async () => {
 		const { engine } = scriptedTeacher(defaultLesson);
 		const chat = createConfiguredChat("Test: failed answer write-ahead");
-		createdChats.push(chat.id);
 		await drainTurn(post(chat.id, { type: "text", text: "quiz me" }), agentFactory(engine));
 		const before = chatStore.getChat(chat.id)!.messages;
 		const save = chatStore.saveMessages;
@@ -880,7 +855,6 @@ describe("canonical persistence failures", () => {
 	it("reports a failed reply save before DONE while keeping the accepted answer durable", async () => {
 		const { engine } = scriptedTeacher(defaultLesson);
 		const chat = createConfiguredChat("Test: failed reply persistence");
-		createdChats.push(chat.id);
 		await drainTurn(post(chat.id, { type: "text", text: "quiz me" }), agentFactory(engine));
 		const save = chatStore.saveMessages;
 		let writes = 0;
@@ -920,7 +894,6 @@ describe("canonical persistence failures", () => {
 	it("does not redeliver a persisted learner steer after usage bookkeeping fails", async () => {
 		const { engine } = scriptedTeacher(() => [() => fauxAssistantMessage([fauxText("Synthetic response")])]);
 		const chat = createConfiguredChat("Test: post-save bookkeeping failure");
-		createdChats.push(chat.id);
 		const steer = newUserMessage("Synthetic learner steer");
 		const appendUsage = chatStore.appendTurnUsage;
 		chatStore.appendTurnUsage = () => { throw new Error("synthetic usage write failure"); };
@@ -946,10 +919,78 @@ describe("canonical persistence failures", () => {
 });
 
 describe("mid-turn navigation (turn liveness + write-ahead)", () => {
+	it("a teacher deadline requests abort once and holds ownership until the running teacher settles", async (t) => {
+		const chat = createConfiguredChat("Test: teacher deadline");
+		const gate = Promise.withResolvers<void>();
+		const entered = Promise.withResolvers<void>();
+		const { engine } = scriptedTeacher(() => [async () => {
+			entered.resolve();
+			await gate.promise;
+			return fauxAssistantMessage([fauxText("First reply")]);
+		}]);
+		t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.now() });
+		let aborts = 0;
+		let view: Promise<string> | undefined;
+		try {
+			const res = await handleChatRequest(post(chat.id, { type: "text", text: "first" }), (opts) => {
+				const agent = createTeacherAgent(undefined, { engine, messages: opts.messages });
+				// This teacher acknowledges cancellation only after its pending work returns.
+				agent.abort = () => { aborts++; };
+				return agent;
+			});
+			assert.equal(res.status, 200);
+			const handle = runningTurn(chat.id)!;
+			view = new Response(handle.subscribe()).text();
+			await entered.promise;
+			t.mock.timers.tick(30 * 60_000);
+			assert.equal(aborts, 1);
+			assert.equal(runningTurn(chat.id), handle);
+			assert.equal(isTurnRunning(chat.id), true);
+			const overlapping = await handleChatRequest(post(chat.id, { type: "text", text: "overlap" }), agentFactory(engine));
+			assert.equal(overlapping.status, 409);
+			t.mock.timers.tick(31 * 60_000);
+			assert.equal(aborts, 1);
+			assert.equal(chatStore.getChat(chat.id)!.messages.length, 1);
+		} finally {
+			t.mock.timers.reset();
+			gate.resolve();
+			await view;
+		}
+		assert.equal(isTurnRunning(chat.id), false);
+		const next = scriptedTeacher(() => [() => fauxAssistantMessage([fauxText("Second reply")])]);
+		await drainTurn(post(chat.id, { type: "text", text: "second" }), agentFactory(next.engine));
+		assert.equal(chatStore.getChat(chat.id)!.messages.length, 4);
+	});
+
+	it("a settlement observer can claim a successor without losing its handle or live agent", async () => {
+		const chat = createConfiguredChat("Test: settlement listener successor");
+		const { engine } = scriptedTeacher(() => [() => fauxAssistantMessage([fauxText("First reply")])]);
+		const observed: { successor?: TurnPreparation | null; handle?: ReturnType<typeof runningTurn> } = {};
+		const steers: LhMessage[] = [];
+		const nextAgent = { state: { model: { provider: "faux" } }, steer: (m: LhMessage) => steers.push(m) } as unknown as Parameters<typeof registerLiveAgent>[1];
+		const off = subscribe(event => {
+			if (event.type !== "turn-settled" || event.chatId !== chat.id) return;
+			observed.handle = runningTurn(chat.id);
+			observed.successor = claimPreparingTurn(chat.id);
+			registerLiveAgent(chat.id, nextAgent);
+		});
+		try {
+			await drainTurn(post(chat.id, { type: "text", text: "first" }), agentFactory(engine));
+			assert.equal(observed.handle, undefined);
+			assert.ok(observed.successor?.isCurrent());
+			const steer = newUserMessage("for successor");
+			assert.equal(steerLiveChat(chat.id, steer), true);
+			assert.deepEqual(steers, [steer]);
+		} finally {
+			off();
+			unregisterLiveAgent(chat.id);
+			observed.successor?.finish();
+		}
+	});
+
 	it("one turn per chat: a concurrent request is 409'd; the next one after finish is accepted", async () => {
 		const { engine } = scriptedTeacher(defaultLesson);
 		const chat = createConfiguredChat("Test: turn guard");
-		createdChats.push(chat.id);
 
 		const res1 = await handleChatRequest(post(chat.id, { type: "text", text: "teach me the solar system" }), agentFactory(engine)); // acked; the turn runs as a background object (Diet B: no stream to hold)
 		assert.equal(isTurnRunning(chat.id), true, "turn registered as in flight");
@@ -970,7 +1011,6 @@ describe("mid-turn navigation (turn liveness + write-ahead)", () => {
 	it("write-ahead: the learner's answer is durable BEFORE the turn finishes", async () => {
 		const { engine } = scriptedTeacher(defaultLesson);
 		const chat = createConfiguredChat("Test: write-ahead");
-		createdChats.push(chat.id);
 
 		// Turn 1: the teacher asks the quiz (dangling call in the record).
 		await drainTurn(post(chat.id, { type: "text", text: "teach me the solar system" }), agentFactory(engine));
@@ -1001,7 +1041,6 @@ describe("mid-turn navigation (turn liveness + write-ahead)", () => {
 describe("renameChat (the header's click-to-edit title)", () => {
 	it("persists the title and does NOT bump updatedAt — sidebar order must not churn", () => {
 		const chat = chatStore.createChat("old title");
-		createdChats.push(chat.id);
 		const before = chatStore.getChat(chat.id)!.updatedAt;
 		const renamed = chatStore.renameChat(chat.id, "  new title  ");
 		assert.equal(renamed.title, "new title", "trimmed on the way in");
@@ -1020,7 +1059,6 @@ describe("renameChat (the header's click-to-edit title)", () => {
 
 	it("falls back to Untitled session on an all-whitespace title (the honest floor)", () => {
 		const chat = chatStore.createChat("keep me");
-		createdChats.push(chat.id);
 		const renamed = chatStore.renameChat(chat.id, "   ");
 		assert.equal(renamed.title, "Untitled session");
 	});
@@ -1029,38 +1067,19 @@ describe("renameChat (the header's click-to-edit title)", () => {
 describe("the BYOK turn gate (no factory floor — owner, 2026-09-22)", () => {
 	it("a chat with no model refuses the turn with the 503 envelope — nothing lingers", async () => {
 		const chat = chatStore.createChat("Test: unconfigured chat");
-		createdChats.push(chat.id);
-
-		// The record's strong slot belongs to settings-store.test.ts (the
-		// one-fs-owner policy) — READ the resolved truth, never write it.
-		// Refusal holds when the chain is empty; a record-carried strong
-		// slot legitimately opens the gate (the chain is honest both ways).
-		const expectRefusal = effectiveSettings().models.strong === null;
 
 		const res = await handleChatRequest(post(chat.id, { type: "text", text: "teach me the solar system" }), agentFactory(scriptedTeacher(defaultLesson).engine));
-
-		if (expectRefusal) {
-			assert.equal(res.status, 503, "the universal turn gate refuses before beginTurn");
-			const body = (await res.json()) as { error: string; code: string; missing: string[] };
-			assert.equal(body.code, "models_not_configured");
-			assert.deepEqual(body.missing, ["strong"]);
-			assert.match(body.error, /No model configured/);
-		} else {
-			assert.equal(res.status, 200, "the record's strong slot satisfies the conversation chain");
-			await drainRunning(chat.id);
-		}
-
-		// Either way: no phantom liveness, nothing durable from a refused turn.
-		if (expectRefusal) {
-			assert.equal(isTurnRunning(chat.id), false, "the refusal never registers a live turn");
-			const saved = chatStore.getChat(chat.id)!;
-			assert.equal(saved.messages.length, 0, "no write-ahead persist before the gate");
-		}
+		assert.equal(res.status, 503);
+		const body = await res.json();
+		assert.equal(body.code, "models_not_configured");
+		assert.deepEqual(body.missing, ["strong"]);
+		assert.match(body.error, /No model configured/);
+		assert.equal(isTurnRunning(chat.id), false);
+		assert.equal(chatStore.getChat(chat.id)!.messages.length, 0);
 	});
 
 	it("a per-chat model alone opens the gate (the setup flow's exact write)", async () => {
 		const chat = createConfiguredChat("Test: per-chat pin only");
-		createdChats.push(chat.id);
 		const res = await handleChatRequest(post(chat.id, { type: "text", text: "teach me the solar system" }), agentFactory(scriptedTeacher(defaultLesson).engine));
 		assert.equal(res.status, 200, "chat.settings.model satisfies the chain without any record slot");
 		await drainRunning(chat.id);
@@ -1075,7 +1094,6 @@ describe("the key-presence turn gate (provider-key interlude, 2026-09-25)", () =
 	// pins its provider's env var explicitly and restores it after.
 	it("a pinned provider whose key is gone refuses with 503 provider_key_missing — nothing lingers", async () => {
 		const chat = chatStore.createChat("Test: keyless provider");
-		createdChats.push(chat.id);
 		const saved = process.env.TOGETHER_API_KEY;
 		delete process.env.TOGETHER_API_KEY;
 		try {
@@ -1100,7 +1118,6 @@ describe("the key-presence turn gate (provider-key interlude, 2026-09-25)", () =
 
 	it("an env-present key passes the gate (gate by what would run)", async () => {
 		const chat = chatStore.createChat("Test: env-keyed provider");
-		createdChats.push(chat.id);
 		const saved = process.env.OPENAI_API_KEY;
 		process.env.OPENAI_API_KEY = "test-key-presence-gate";
 		try {
@@ -1124,7 +1141,6 @@ describe("background-turn runner (owner ruling 2026-09-25: every turn is a serve
 		const gate = new Promise<void>((r) => (release = r));
 		const engine = gatedTeacher(gate);
 		const chat = createConfiguredChat("Test: ack-and-close");
-		createdChats.push(chat.id);
 
 		const res = await handleChatRequest(post(chat.id, { type: "text", text: "hold it" }), agentFactory(engine));
 		assert.equal(res.status, 200);
@@ -1145,7 +1161,6 @@ describe("background-turn runner (owner ruling 2026-09-25: every turn is a serve
 		const gate = new Promise<void>((r) => (release = r));
 		const engine = gatedTeacher(gate);
 		const chat = createConfiguredChat("Test: reattach replay");
-		createdChats.push(chat.id);
 
 		const ack = await handleChatRequest(post(chat.id, { type: "text", text: "hold my turn" }), agentFactory(engine));
 		assert.equal(ack.status, 200);
@@ -1200,7 +1215,6 @@ describe("background-turn runner (owner ruling 2026-09-25: every turn is a serve
 		faux.setResponses([fauxAssistantMessage([fauxText(long)])]);
 		const engine: PiEngine = { model: faux.getModel(), streamFn: faux.streamSimple };
 		const chat = createConfiguredChat("Test: compaction law");
-		createdChats.push(chat.id);
 		const body = await drainTurn(post(chat.id, { type: "text", text: "go" }), agentFactory(engine));
 		const events = eventsOf(body);
 		const updates = events.filter((e) => e.type === "message_update");
@@ -1221,7 +1235,6 @@ describe("background-turn runner (owner ruling 2026-09-25: every turn is a serve
 	it("remote abort: any client can stop a running turn; the partial persists; subscribers close cleanly", async () => {
 		const engine = abortableTeacher();
 		const chat = createConfiguredChat("Test: remote abort");
-		createdChats.push(chat.id);
 
 		const res = await handleChatRequest(post(chat.id, { type: "text", text: "wait forever" }), agentFactory(engine));
 		assert.equal(res.status, 200);
@@ -1247,7 +1260,6 @@ describe("background-turn runner (owner ruling 2026-09-25: every turn is a serve
 	it("subscribe after settle: the cheap terminal tells the client the record is current", async () => {
 		const { engine } = scriptedTeacher(defaultLesson);
 		const chat = createConfiguredChat("Test: settled terminal");
-		createdChats.push(chat.id);
 
 		// A quiet chat: no turn ever ran — the stream is the same terminal.
 		const term = settledTurnResponse();
@@ -1266,7 +1278,6 @@ describe("background-turn runner (owner ruling 2026-09-25: every turn is a serve
 			const gate = new Promise<void>((r) => (releaseFns.push(r)));
 			const engine = gatedTeacher(gate);
 			const chat = createConfiguredChat(`Test: two-chat ${n}`);
-			createdChats.push(chat.id);
 			return { n, engine, chat };
 		});
 
@@ -1317,7 +1328,6 @@ it("explain tool call persists as a pending part; the free-text answer reveals t
 		},
 	]);
 	const chat = createConfiguredChat("Test: explain mechanic");
-	createdChats.push(chat.id);
 
 	// Free-recall armed: the mechanic swap is the ONLY change to the registry.
 	const tools = createTeacherTools(
@@ -1381,7 +1391,6 @@ describe("the silent dismissal (A2)", () => {
 	it("writes the toolResult with NO wake — the next plain message carries it to the model", async () => {
 		const { engine, calls } = scriptedTeacher(defaultLesson);
 		const chat = createConfiguredChat("Test: silent dismissal");
-		createdChats.push(chat.id);
 
 		// Turn 1: the quiz dangles.
 		await drainTurn(post(chat.id, { type: "text", text: "teach me the solar system" }), agentFactory(engine));
@@ -1411,14 +1420,12 @@ describe("the silent dismissal (A2)", () => {
 	it("rejects honestly: unknown chat 404, no dangling question 400", async () => {
 		assert.equal((await dismissPost("chat_nonexistent", "call-x")).status, 404);
 		const chat = createConfiguredChat("Test: dismiss no question");
-		createdChats.push(chat.id);
 		chatStore.saveMessages(chat.id, [{ id: "u1", role: "user", content: "hi", timestamp: 1 } as never]);
 		assert.equal((await dismissPost(chat.id, "call-x")).status, 400);
 	});
 
 	it("parallel quizzes dismiss call-by-call — the composer returns only when nothing dangles", async () => {
 		const chat = createConfiguredChat("Test: parallel dismiss");
-		createdChats.push(chat.id);
 		// Two quiz calls in one assistant message (the sequential-execution
 		// shape the tools opt into).
 		chatStore.saveMessages(chat.id, [
@@ -1485,7 +1492,6 @@ describe("parallel question calls: the answer defers its wake while a sibling da
 	it("the sibling answer wakes NOTHING; the last answer fires the one turn with both results adjacent", async () => {
 		const { engine, calls } = scriptedTeacher(parallelLesson);
 		const chat = createConfiguredChat("Test: parallel questions");
-		createdChats.push(chat.id);
 
 		// Turn 1: the batch lands; both calls dangle (the dock shows the quiz —
 		// the first in call order).
@@ -1553,7 +1559,6 @@ describe("parallel rounds: the LAST resolution decides the wake (owner ruling 20
 	it("round 1 — answer then dismiss: NO wake at all (ending on a dismissal pauses)", async () => {
 		const { engine, calls } = scriptedTeacher(batchLesson);
 		const chat = createConfiguredChat("Test: round 1");
-		createdChats.push(chat.id);
 		await drainTurn(post(chat.id, { type: "text", text: "two questions please" }), agentFactory(engine));
 
 		// Answer the quiz — deferred by the parallel gate.
@@ -1573,7 +1578,6 @@ describe("parallel rounds: the LAST resolution decides the wake (owner ruling 20
 	it("round 2 — dismiss then answer: exactly one wake carrying both results", async () => {
 		const { engine, calls } = scriptedTeacher(batchLesson);
 		const chat = createConfiguredChat("Test: round 2");
-		createdChats.push(chat.id);
 		await drainTurn(post(chat.id, { type: "text", text: "two questions please" }), agentFactory(engine));
 
 		assert.equal((await dismissPost(chat.id, "call-1")).status, 200);
@@ -1602,7 +1606,6 @@ describe("composer steering: POST /api/chats/[id]/steer", () => {
 
 	it("honest rejections: 404 unknown chat, 400 bad input, 409 when no turn is live", async () => {
 		const chat = createConfiguredChat("Test: steer rejections");
-		createdChats.push(chat.id);
 		assert.equal((await steerPost("chat_nope", { input: { type: "steer", id: "steer_1", text: "hi" } })).status, 404);
 		assert.equal((await steerPost(chat.id, { input: { type: "steer", id: "", text: "hi" } })).status, 400);
 		assert.equal((await steerPost(chat.id, { input: { type: "text", text: "hi" } })).status, 400);
@@ -1634,7 +1637,6 @@ describe("composer steering: POST /api/chats/[id]/steer", () => {
 		const engine = { model: faux.getModel(), streamFn: faux.streamSimple };
 
 		const chat = createConfiguredChat("Test: steer live");
-		createdChats.push(chat.id);
 
 		// The turn starts and holds at the first model call.
 		const turnRes = await handleChatRequest(post(chat.id, { type: "text", text: "teach me" }), agentFactory(engine as never));
@@ -1699,7 +1701,6 @@ describe("duplicate provider tool-call ids (the Lacan fix)", () => {
 		]);
 
 		const chat = createConfiguredChat("Lacan: duplicate call_0 turns");
-		createdChats.push(chat.id);
 		// Turn 1: the ask question.
 		await drainTurn(post(chat.id, { type: "text", text: "teach me Lacan" }), agentFactory(engine));
 		let saved = chatStore.getChat(chat.id)!;

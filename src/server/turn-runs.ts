@@ -10,23 +10,17 @@
  * GET .../stream entry. globalThis spans module instances within the
  * process.
  *
- * Registration lifecycle: chat-handler registers the handle the moment
- * the turn starts (after the 409 guard) and its onFinish unregisters LAST
- * — after persist, usage, extraction, and endTurn — so anything that sees
- * "no running turn" sees durable record truth. Failed settlement also
- * retains its small notice before unregistering, so late attachments do
- * not mistake an unsaved reply for success. The per-chat
+ * Chat-handler registers the handle when the turn starts. Settlement
+ * persists messages and usage, reconciles steers, and unregisters the
+ * handle before endTurn publishes the event. A listener can then claim
+ * the next turn. Failed settlement retains a notice for late attachments.
+ * The per-chat
  * 409 guard means a chatId can hold at most one handle. Private preparation
  * registers one stable outer handle before awaiting its callback, then
  * delegates to the real teacher without replacing that registry entry.
- * Preparation cannot expire while executing; once handed off, beginTurn's
- * ordinary 30-minute teacher TTL bounds the pathological never-settling
- * case. A later accepted turn overwrites the stale handle (Map.set), and
- * owner-fenced cleanup cannot unregister that successor.
- *
- * App-quit mid-turn (the process dying with an un-persisted turn) is the
- * SAME residual as before the wave: the registry is memory-only, the
- * write-ahead record + liveness TTL recovery cover the next mount.
+ * The teacher's deadline requests abort. The running handle and the chat
+ * claim remain available until cleanup completes. A process restart drops
+ * these registries, leaving the persisted input available for recovery.
  */
 
 import type { PiTurnHandle } from "./pi/ui-stream.ts";
@@ -66,8 +60,8 @@ export function registerTurn(chatId: string, handle: PiTurnHandle): void {
 	runs().set(chatId, handle);
 }
 
-/** Unregister at settle — LAST (after endTurn). Preparation passes its
- * stable outer handle as a fence; ordinary callers retain the default. */
+/** Remove the settled handle before publishing turn-settled. Callers that own
+ * a specific handle pass it to avoid clearing a replacement. */
 export function unregisterTurn(chatId: string, ownerHandle?: PiTurnHandle): void {
 	if (ownerHandle && runs().get(chatId) !== ownerHandle) return;
 	runs().delete(chatId);
