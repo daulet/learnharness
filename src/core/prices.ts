@@ -13,6 +13,10 @@ export interface SessionPricing {
 	turnCosts: Record<string, number | null>;
 }
 
+export function isCliProvider(provider: string | undefined): boolean {
+	return provider === "codex-cli" || provider === "claude-code";
+}
+
 export function isChatGPTPlan(model: string | undefined): boolean {
 	return model?.startsWith("chatgpt:") === true;
 }

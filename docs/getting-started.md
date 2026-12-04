@@ -8,12 +8,23 @@ Open **Settings → Providers** and configure a connection:
 
 - **Provider API keys:** use your own account and pay that provider's rates.
 - **Subscription connections:** ChatGPT, GitHub Copilot, and Grok use their respective sign-in flows and account limits. They do not silently fall back to API-key billing.
+- **[Codex CLI](#local-codex-cli):** use the ChatGPT login from a locally installed Codex CLI.
 - **[Claude Code](claude-code.md):** use a separately installed and authenticated CLI. Its own configuration controls routing and billing; this is not a subscription-only guarantee.
 - **[Custom endpoint](custom-providers.md):** connect one OpenAI-compatible server, including a local model server. LearnHarness does not install or download models.
 
 Choose **Strong**, **Cheap**, and **Vision** models in Settings. There are no factory model selections. New sessions start with Strong; background roles use their assigned slots or role overrides. A model selected inside an existing session belongs to that session and does not change background-role choices.
 
 Optional web search supports Tavily, Brave, Exa, Firecrawl, and hosted Ollama search; configure a key for the engine you want to use. Research can still fetch known URLs without a search key. Dictation has its own service key below.
+
+## Local Codex CLI
+
+1. Install Codex on the machine running LearnHarness. Run `codex login`, choose ChatGPT, and confirm with `codex login status`.
+2. Turn on **Settings → Providers → External CLI → Codex**. Use **Check again** after changing accounts or installing the CLI.
+3. In **Settings → Models**, choose a model under **codex-cli** for the slots you want to use. Lessons and background roles assigned to those slots use the CLI’s configured provider. On managed machines, the workspace gateway can determine routing and billing.
+
+To use OpenAI directly for this checkout, set `LH_CODEX_MODEL_PROVIDER=openai` in `.env.development.local` for `npm run dev`. With the variable unset, LearnHarness follows your CLI provider.
+
+LearnHarness discovers models through the CLI and checks its ChatGPT login before each model request. It starts a temporary Codex thread with the lesson transcript and available LearnHarness tools. LearnHarness executes tool calls and supplies the results on the next request. The CLI must support the app-server dynamic tool protocol. This integration targets Codex CLI 0.173.0.
 
 ## Start a session
 

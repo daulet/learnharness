@@ -74,6 +74,7 @@ export interface ModelCatalogRefreshResponse {
 
 /** One row of the providers surface. */
 export interface CatalogProvider {
+	statusMessage?: string;
 	id: string;
 	/** Credential environment-variable name; empty for subscription/native CLI routes. */
 	envVar: string;

@@ -22,6 +22,7 @@ import { chatGPTModel } from "./chatgpt-bridge.ts";
 import { chatGPTStream } from "./chatgpt-stream.ts";
 import type { ChatGPTDispatchLifecycle } from "./chatgpt-request-cycle.ts";
 import { createClaudeCodeProvider } from "./claude-code/provider.ts";
+import { createCodexProvider } from "./codex/stream.ts";
 import { streamClaudeCode } from "./claude-code/stream.ts";
 import { nativeSubscriptionId, nativeSubscriptionModel } from "./subscription-bridge.ts";
 import { nativeSubscriptionStream } from "./subscription-stream.ts";
@@ -82,6 +83,7 @@ function withCatalogOverlay(provider: Provider): Provider {
 
 let collection: ReturnType<typeof createModels> | undefined;
 interface ProviderSource {
+	codexModels?(): Model<Api>[];
 	sync(models: MutableModels): void;
 	isCustom(id: string): boolean;
 }
@@ -118,6 +120,7 @@ export function piModels() {
 				? { ...provider, ...lazyApi(() => import("@earendil-works/pi-ai/api/bedrock-converse-stream")) }
 				: provider));
 		}
+		collection.setProvider(createCodexProvider(() => providerSource?.codexModels?.() ?? []));
 		collection.setProvider(createClaudeCodeProvider(streamClaudeCode));
 	}
 	providerSource?.sync(collection);
